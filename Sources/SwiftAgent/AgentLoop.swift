@@ -1,0 +1,241 @@
+//
+//  AgentLoop.swift
+//  SwiftAgent
+//
+//  Reusable multi-step agent loop supporting both conversational agents
+//  (like the Workbench Agent Companion) and tool-calling node execution.
+//
+
+import Foundation
+
+public enum AgentLoopError: Error, Sendable, CustomStringConvertible {
+    case cancelled
+    case budgetExceeded(String)
+    case emptyResponse
+
+    public var description: String {
+        switch self {
+        case .cancelled: return "Cancelled."
+        case .budgetExceeded(let reason): return reason
+        case .emptyResponse: return "The model returned no response choices."
+        }
+    }
+}
+
+/// Callbacks emitted during an agent turn so UI or execution hosts can stream
+/// live tool activity and enforce spend caps.
+public struct AgentLoopObserver: Sendable {
+    public var checkBudget: (@Sendable () async -> String?)?
+    public var onSpend: (@Sendable (Spend) async -> String?)?
+    public var onToolCallStart: (@Sendable (String, JSONValue) async -> Void)?
+    public var onToolCallComplete: (@Sendable (ToolCallTrace) async -> Void)?
+
+    public init(
+        checkBudget: (@Sendable () async -> String?)? = nil,
+        onSpend: (@Sendable (Spend) async -> String?)? = nil,
+        onToolCallStart: (@Sendable (String, JSONValue) async -> Void)? = nil,
+        onToolCallComplete: (@Sendable (ToolCallTrace) async -> Void)? = nil
+    ) {
+        self.checkBudget = checkBudget
+        self.onSpend = onSpend
+        self.onToolCallStart = onToolCallStart
+        self.onToolCallComplete = onToolCallComplete
+    }
+}
+
+/// The result of running a conversational agent turn.
+public struct AgentTurnResult: Sendable {
+    public var reply: String
+    public var messages: [ChatMessage]
+    public var toolCalls: [ToolCallTrace]
+    public var spend: Spend
+    public var durationMs: String
+
+    public init(reply: String, messages: [ChatMessage], toolCalls: [ToolCallTrace], spend: Spend, durationMs: String) {
+        self.reply = reply
+        self.messages = messages
+        self.toolCalls = toolCalls
+        self.spend = spend
+        self.durationMs = durationMs
+    }
+}
+
+public enum AgentLoop {
+    /// Safety cap when an endpoint neither reports cost nor has a configured price row.
+    public static let blindIterationCeiling = 60
+
+    /// Runs a conversational turn against `provider`, dynamically refreshing
+    /// the system prompt, skills, and tool definitions before each LLM completion
+    /// so view-navigation tools immediately take effect mid-turn.
+    public static func runConversationalTurn(
+        history: [ChatMessage],
+        userPrompt: String,
+        model: String,
+        temperature: Double = 0.2,
+        compaction: any AgentContextCompactor = AgentCompactionStrategy.none,
+        connection: LLMSnapshot,
+        llm: any AgentLLMClient,
+        provider: any AgentToolProvider,
+        observer: AgentLoopObserver = AgentLoopObserver()
+    ) async throws -> AgentTurnResult {
+        let clock = ContinuousClock()
+        let start = clock.now
+
+        var messages = history.filter { $0.role != "system" }
+        messages.append(ChatMessage(role: "user", content: userPrompt))
+
+        var spend = Spend.zero
+        var traces: [ToolCallTrace] = []
+        var iterations = 0
+
+        while true {
+            if Task.isCancelled { throw AgentLoopError.cancelled }
+            if let reason = await observer.checkBudget?() {
+                throw AgentLoopError.budgetExceeded(reason)
+            }
+            if spend.flyingBlind && iterations >= Self.blindIterationCeiling {
+                throw AgentLoopError.budgetExceeded(
+                    "\(model) reported no cost and has no price set — stopped after \(iterations) tool calls."
+                )
+            }
+            iterations += 1
+
+            let baseSystemText = await provider.systemPrompt()
+            let skills = await provider.availableSkills()
+            let skillTool = AgentSkillTool(skills: skills)
+
+            let systemText: String = {
+                let skillSection = AgentSkill.systemPromptSection(for: skills)
+                guard !skillSection.isEmpty else { return baseSystemText }
+                if baseSystemText.contains("AVAILABLE SKILLS:") {
+                    return baseSystemText
+                }
+                return baseSystemText.isEmpty ? skillSection : "\(baseSystemText)\n\n\(skillSection)"
+            }()
+
+            var toolDefs = await provider.availableTools()
+            if !skills.isEmpty, !toolDefs.contains(where: { $0.name == AgentSkill.loadToolName }) {
+                toolDefs.append(contentsOf: skillTool.definitions)
+            }
+            let chatTools = toolDefs.map(\.chatTool)
+
+            let compactionResult = try await compaction.prepareTurn(
+                messages: messages,
+                model: model,
+                connection: connection,
+                llm: llm
+            )
+            messages = compactionResult.canonicalMessages
+            if !compactionResult.spend.isEmpty {
+                spend += compactionResult.spend
+                if let reason = await observer.onSpend?(compactionResult.spend) {
+                    throw AgentLoopError.budgetExceeded(reason)
+                }
+            }
+
+            var requestMessages: [ChatMessage] = []
+            if !systemText.isEmpty {
+                requestMessages.append(ChatMessage(role: "system", content: systemText))
+            }
+            requestMessages.append(contentsOf: compactionResult.requestMessages)
+
+            let request = ChatCompletionRequest(
+                model: model,
+                messages: requestMessages,
+                tools: chatTools.isEmpty ? nil : chatTools,
+                tool_choice: chatTools.isEmpty ? nil : .string("auto"),
+                temperature: temperature,
+                usage: connection.requestProviderCost ? UsageRequest() : nil
+            )
+
+            let response = try await llm.complete(request, connection: connection)
+            let delta = Pricing.spend(model: model, usage: response.usage, prices: connection.prices)
+            spend += delta
+            if let reason = await observer.onSpend?(delta) {
+                throw AgentLoopError.budgetExceeded(reason)
+            }
+
+            guard let choice = response.choices.first else {
+                throw AgentLoopError.emptyResponse
+            }
+            let message = choice.message
+
+            if let calls = message.tool_calls, !calls.isEmpty {
+                messages.append(ChatMessage(role: "assistant", content: message.content, tool_calls: calls))
+                let allowedNames = Set(toolDefs.map(\.name))
+
+                for call in calls {
+                    if Task.isCancelled { throw AgentLoopError.cancelled }
+                    let args = JSONValue.parse(call.function.arguments) ?? .object([:])
+                    await observer.onToolCallStart?(call.function.name, args)
+                    let callStart = clock.now
+
+                    let result: String
+                    if call.function.name == AgentSkill.loadToolName, !skills.isEmpty {
+                        do {
+                            result = try await skillTool.call(name: call.function.name, arguments: args)
+                        } catch {
+                            if error is CancellationError { throw error }
+                            result = "ERROR: \(error)"
+                        }
+                    } else if allowedNames.contains(call.function.name) {
+                        do {
+                            result = try await provider.execute(name: call.function.name, arguments: args)
+                        } catch {
+                            if error is CancellationError { throw error }
+                            result = "ERROR: \(error)"
+                        }
+                    } else {
+                        result = "ERROR: Tool '\(call.function.name)' is not available in the current view."
+                    }
+
+                    let trace = ToolCallTrace(
+                        name: shortToolName(call.function.name),
+                        argsSummary: summarize(args.displayText, limit: 80),
+                        resultSummary: summarize(result, limit: 100),
+                        ms: formatDuration(callStart.duration(to: clock.now))
+                    )
+                    traces.append(trace)
+                    await observer.onToolCallComplete?(trace)
+
+                    messages.append(ChatMessage(
+                        role: "tool",
+                        content: result,
+                        tool_call_id: call.id,
+                        name: call.function.name
+                    ))
+                }
+                continue
+            }
+
+            let reply = (message.content ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            messages.append(ChatMessage(role: "assistant", content: reply))
+            let totalDuration = formatDuration(start.duration(to: clock.now))
+            return AgentTurnResult(
+                reply: reply,
+                messages: messages,
+                toolCalls: traces,
+                spend: spend,
+                durationMs: totalDuration
+            )
+        }
+    }
+
+    // MARK: - Formatting Helpers
+
+    public static func shortToolName(_ qualified: String) -> String {
+        guard let range = qualified.range(of: "__") else { return qualified }
+        return String(qualified[range.upperBound...])
+    }
+
+    public static func summarize(_ text: String, limit: Int) -> String {
+        let collapsed = text.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        guard collapsed.count > limit else { return collapsed }
+        return String(collapsed.prefix(limit)) + "…"
+    }
+
+    public static func formatDuration(_ duration: Duration) -> String {
+        let seconds = Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18
+        return String(format: "%.1fs", seconds)
+    }
+}

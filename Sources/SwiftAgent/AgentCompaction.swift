@@ -1,0 +1,626 @@
+//
+//  AgentCompaction.swift
+//  SwiftAgent
+//
+//  Context compaction strategies for managing agent conversation history
+//  before sending requests to the LLM.
+//
+
+import Foundation
+
+/// The outcome of preparing an agent's conversation history for an LLM completion step.
+public struct AgentCompactionResult: Sendable {
+    /// Updated canonical messages (e.g. if an LLM summary checkpoint folded older turns).
+    public var canonicalMessages: [ChatMessage]
+    /// Projected messages to send in the current `ChatCompletionRequest` (e.g. with older
+    /// tool observations masked).
+    public var requestMessages: [ChatMessage]
+    /// Any LLM spend incurred by the compaction step itself (e.g. an LLM-Summary call).
+    public var spend: Spend
+
+    public init(
+        canonicalMessages: [ChatMessage],
+        requestMessages: [ChatMessage],
+        spend: Spend = .zero
+    ) {
+        self.canonicalMessages = canonicalMessages
+        self.requestMessages = requestMessages
+        self.spend = spend
+    }
+}
+
+/// A strategy that compacts or transforms an agent's conversation history
+/// before it is sent to the LLM, while keeping the canonical transcript intact
+/// or folding older turns into summary checkpoints.
+public protocol AgentContextCompactor: Sendable {
+    /// Synchronous compaction projection (used by stateless strategies like Observation Masking).
+    func compact(_ messages: [ChatMessage]) -> [ChatMessage]
+
+    /// Asynchronous turn preparation that may optionally invoke `llm` (e.g. for LLM-Summary
+    /// or Hybrid compaction) and return both updated canonical messages and projected request messages.
+    func prepareTurn(
+        messages: [ChatMessage],
+        model: String,
+        connection: LLMSnapshot,
+        llm: any AgentLLMClient
+    ) async throws -> AgentCompactionResult
+}
+
+public extension AgentContextCompactor {
+    func prepareTurn(
+        messages: [ChatMessage],
+        model: String,
+        connection: LLMSnapshot,
+        llm: any AgentLLMClient
+    ) async throws -> AgentCompactionResult {
+        AgentCompactionResult(
+            canonicalMessages: messages,
+            requestMessages: compact(messages),
+            spend: .zero
+        )
+    }
+}
+
+// MARK: - Observation Masking
+
+/// Configuration for the environment Observation Masking strategy
+/// (Lindenbauer et al., "The Complexity Trap", arXiv:2508.21433v3).
+///
+/// Preserves the full history of reasoning and tool-call actions (`user` and `assistant`
+/// messages), while replacing `role == "tool"` observations older than `window`
+/// tool-calling turns with a compact placeholder.
+public struct ObservationMaskingConfig: Codable, Sendable, Equatable {
+    /// Rolling window size `M` in tool-calling turns. Tool outputs from the most
+    /// recent `window` tool-calling turns are kept in full; older tool outputs are masked.
+    public var window: Int
+    /// Minimum character count before an observation is masked. Observations shorter
+    /// than or equal to this threshold are kept as-is to avoid replacing tiny outputs
+    /// with a longer placeholder.
+    public var minCharactersToMask: Int
+    /// Tool names whose observations are never masked (e.g. progressive-disclosure
+    /// `load_skill` outputs that provide ongoing instructions).
+    public var exemptToolNames: Set<String>
+
+    public static let defaultWindow = 10
+
+    public init(
+        window: Int = Self.defaultWindow,
+        minCharactersToMask: Int = 0,
+        exemptToolNames: Set<String> = [AgentSkill.loadToolName]
+    ) {
+        self.window = max(0, window)
+        self.minCharactersToMask = max(0, minCharactersToMask)
+        self.exemptToolNames = exemptToolNames
+    }
+}
+
+/// Concrete compactor implementing rolling-window environment Observation Masking.
+public struct ObservationMaskingCompactor: AgentContextCompactor, Codable, Sendable, Equatable {
+    public var config: ObservationMaskingConfig
+
+    public init(config: ObservationMaskingConfig = ObservationMaskingConfig()) {
+        self.config = config
+    }
+
+    public init(
+        window: Int = ObservationMaskingConfig.defaultWindow,
+        minCharactersToMask: Int = 0,
+        exemptToolNames: Set<String> = [AgentSkill.loadToolName]
+    ) {
+        self.config = ObservationMaskingConfig(
+            window: window,
+            minCharactersToMask: minCharactersToMask,
+            exemptToolNames: exemptToolNames
+        )
+    }
+
+    public func compact(_ messages: [ChatMessage]) -> [ChatMessage] {
+        guard !messages.isEmpty else { return [] }
+
+        // Group tool messages by their owning tool-calling turn T_i.
+        // An assistant message with non-empty `tool_calls` begins a new tool-calling turn,
+        // and any subsequent `role == "tool"` messages belong to that turn until the next
+        // assistant tool-calling turn (or user/assistant message).
+        var messageTurnIndex = Array<Int?>(repeating: nil, count: messages.count)
+        var currentTurnIndex: Int? = nil
+        var totalToolTurns = 0
+
+        for (idx, msg) in messages.enumerated() {
+            if msg.role == "assistant", let calls = msg.tool_calls, !calls.isEmpty {
+                currentTurnIndex = totalToolTurns
+                totalToolTurns += 1
+            } else if msg.role == "tool" {
+                if let activeTurn = currentTurnIndex {
+                    messageTurnIndex[idx] = activeTurn
+                } else {
+                    // Orphan tool message at the start of a slice: treat as its own turn.
+                    messageTurnIndex[idx] = totalToolTurns
+                    totalToolTurns += 1
+                }
+            } else {
+                currentTurnIndex = nil
+            }
+        }
+
+        let cutoffTurn = totalToolTurns - max(0, config.window)
+        guard cutoffTurn > 0 else { return messages }
+
+        var compacted: [ChatMessage] = []
+        compacted.reserveCapacity(messages.count)
+
+        for (idx, msg) in messages.enumerated() {
+            guard msg.role == "tool",
+                  let turnIdx = messageTurnIndex[idx],
+                  turnIdx < cutoffTurn else {
+                compacted.append(msg)
+                continue
+            }
+
+            if let toolName = msg.name, config.exemptToolNames.contains(toolName) {
+                compacted.append(msg)
+                continue
+            }
+
+            let content = msg.content ?? ""
+            if content.count <= config.minCharactersToMask {
+                compacted.append(msg)
+                continue
+            }
+
+            let placeholder = Self.placeholder(for: content)
+            guard placeholder.count < content.count || config.minCharactersToMask == 0 else {
+                compacted.append(msg)
+                continue
+            }
+
+            var masked = msg
+            masked.content = placeholder
+            compacted.append(masked)
+        }
+
+        return compacted
+    }
+
+    /// Produces a concise placeholder for a masked tool observation matching the
+    /// SWE-agent / Complexity Trap formulation.
+    public static func placeholder(for content: String) -> String {
+        let lineCount = max(1, content.split(separator: "\n", omittingEmptySubsequences: false).count)
+        let unit = lineCount == 1 ? "line" : "lines"
+        return "Previous \(lineCount) \(unit) omitted for brevity."
+    }
+}
+
+// MARK: - LLM Summarization
+
+/// Configuration for trajectory summarization (`LLM-Summary`, Section 3.2 of arXiv:2508.21433v3).
+///
+/// Triggers when the number of tool-calling turns since the start (or since the last summary
+/// checkpoint) reaches `accumulateTurns + tailTurns` (`N + M`). Summarizes the older `N`
+/// turns into a single structured checkpoint message while preserving the initial user context
+/// and the most recent `tailTurns` (`M`) turns unaltered.
+public struct LLMSummaryConfig: Codable, Sendable, Equatable {
+    /// Number of tool-calling turns `N` to accumulate before summarizing.
+    public var accumulateTurns: Int
+    /// Number of trailing tool-calling turns `M` kept unaltered after a summary checkpoint.
+    public var tailTurns: Int
+    /// Optional model override `π'` for generating summaries. When `nil`, uses the active turn's model.
+    public var summarizerModel: String?
+    /// Optional custom system prompt for the summarizer LLM.
+    public var customPrompt: String?
+
+    public static let defaultAccumulateTurns = 21
+    public static let defaultHybridAccumulateTurns = 43
+    public static let defaultTailTurns = 10
+
+    public init(
+        accumulateTurns: Int = Self.defaultAccumulateTurns,
+        tailTurns: Int = Self.defaultTailTurns,
+        summarizerModel: String? = nil,
+        customPrompt: String? = nil
+    ) {
+        self.accumulateTurns = max(1, accumulateTurns)
+        self.tailTurns = max(0, tailTurns)
+        self.summarizerModel = summarizerModel
+        self.customPrompt = customPrompt
+    }
+}
+
+/// Concrete compactor implementing `LLM-Summary` trajectory folding.
+public struct LLMSummaryCompactor: AgentContextCompactor, Codable, Sendable, Equatable {
+    public static let checkpointHeader = "[CONTEXT SUMMARY CHECKPOINT]"
+
+    /// Structured state-tracking prompt adapted from Appendix A.3 of arXiv:2508.21433v3.
+    public static let defaultSummarizerSystemPrompt = """
+    You are maintaining a context-aware state summary for an interactive agent. \
+    You will be given a list of history events (and optionally a previous summary checkpoint) \
+    and asked to produce an updated structured summary covering everything up to the cutoff point.
+
+    Preserve critical details such as file paths, identifiers, error messages, tool names, and decisions. \
+    Format your response using the following sections:
+
+    <USER_CONTEXT>
+    Preserve essential user requirements, goals, and clarifications in concise form.
+    </USER_CONTEXT>
+
+    <COMPLETED>
+    Tasks, tool calls, and milestones completed so far, with key outcomes.
+    </COMPLETED>
+
+    <PENDING>
+    Tasks or follow-up steps that still need to be completed.
+    </PENDING>
+
+    <CURRENT_STATE>
+    Current state of the environment, project, workflow, or resources modified or inspected.
+    </CURRENT_STATE>
+    """
+
+    public var config: LLMSummaryConfig
+
+    public init(config: LLMSummaryConfig = LLMSummaryConfig()) {
+        self.config = config
+    }
+
+    public init(
+        accumulateTurns: Int = LLMSummaryConfig.defaultAccumulateTurns,
+        tailTurns: Int = LLMSummaryConfig.defaultTailTurns,
+        summarizerModel: String? = nil,
+        customPrompt: String? = nil
+    ) {
+        self.config = LLMSummaryConfig(
+            accumulateTurns: accumulateTurns,
+            tailTurns: tailTurns,
+            summarizerModel: summarizerModel,
+            customPrompt: customPrompt
+        )
+    }
+
+    public func compact(_ messages: [ChatMessage]) -> [ChatMessage] {
+        messages
+    }
+
+    public func prepareTurn(
+        messages: [ChatMessage],
+        model: String,
+        connection: LLMSnapshot,
+        llm: any AgentLLMClient
+    ) async throws -> AgentCompactionResult {
+        guard !messages.isEmpty else {
+            return AgentCompactionResult(canonicalMessages: [], requestMessages: [], spend: .zero)
+        }
+
+        // Locate the most recent summary checkpoint, if any.
+        let lastCheckpointIndex = messages.lastIndex(where: { Self.isCheckpoint($0) })
+        let searchStartIndex = (lastCheckpointIndex ?? -1) + 1
+
+        // Identify the start message index of each tool-calling turn after `lastCheckpointIndex`.
+        var turnStartIndices: [Int] = []
+        if searchStartIndex < messages.count {
+            for idx in searchStartIndex..<messages.count {
+                let msg = messages[idx]
+                if msg.role == "assistant", let calls = msg.tool_calls, !calls.isEmpty {
+                    turnStartIndices.append(idx)
+                }
+            }
+        }
+
+        let threshold = config.accumulateTurns + config.tailTurns
+        guard turnStartIndices.count >= threshold else {
+            return AgentCompactionResult(
+                canonicalMessages: messages,
+                requestMessages: messages,
+                spend: .zero
+            )
+        }
+
+        // Determine the slice boundary: keep the trailing `tailTurns` turns intact.
+        let tailStartTurnPos = turnStartIndices.count - config.tailTurns
+        let sliceEndExclusive: Int
+        if config.tailTurns == 0 {
+            sliceEndExclusive = messages.count
+        } else {
+            sliceEndExclusive = turnStartIndices[tailStartTurnPos]
+        }
+
+        // Preserve initial user message(s) at the very beginning of the conversation (`o_user`).
+        let firstUserIndex = messages.firstIndex(where: { $0.role == "user" && !Self.isCheckpoint($0) })
+        let sliceStart: Int
+        if let lastCheckpointIndex {
+            sliceStart = lastCheckpointIndex
+        } else if let firstUserIndex, firstUserIndex < sliceEndExclusive {
+            sliceStart = firstUserIndex + 1
+        } else {
+            sliceStart = 0
+        }
+
+        guard sliceStart < sliceEndExclusive else {
+            return AgentCompactionResult(
+                canonicalMessages: messages,
+                requestMessages: messages,
+                spend: .zero
+            )
+        }
+
+        let sliceToSummarize = Array(messages[sliceStart..<sliceEndExclusive])
+        let initialUserContext = firstUserIndex.map { messages[$0].content ?? "" } ?? ""
+        let transcriptText = Self.renderTranscript(
+            initialUserContext: initialUserContext,
+            slice: sliceToSummarize
+        )
+
+        let summaryModel = (config.summarizerModel?.isEmpty == false) ? config.summarizerModel! : model
+        let systemPrompt = config.customPrompt ?? Self.defaultSummarizerSystemPrompt
+
+        let summaryRequest = ChatCompletionRequest(
+            model: summaryModel,
+            messages: [
+                ChatMessage(role: "system", content: systemPrompt),
+                ChatMessage(role: "user", content: transcriptText)
+            ],
+            tools: nil,
+            tool_choice: nil,
+            temperature: 0.0,
+            usage: connection.requestProviderCost ? UsageRequest() : nil
+        )
+
+        let response = try await llm.complete(summaryRequest, connection: connection)
+        let summarySpend = Pricing.spend(model: summaryModel, usage: response.usage, prices: connection.prices)
+        let summaryBody = (response.choices.first?.message.content ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let checkpointMessage = ChatMessage(
+            role: "user",
+            content: "\(Self.checkpointHeader)\n\(summaryBody)"
+        )
+
+        var newCanonical: [ChatMessage] = []
+        if sliceStart > 0 {
+            newCanonical.append(contentsOf: messages[0..<sliceStart])
+        }
+        newCanonical.append(checkpointMessage)
+        if sliceEndExclusive < messages.count {
+            newCanonical.append(contentsOf: messages[sliceEndExclusive..<messages.count])
+        }
+
+        return AgentCompactionResult(
+            canonicalMessages: newCanonical,
+            requestMessages: newCanonical,
+            spend: summarySpend
+        )
+    }
+
+    public static func isCheckpoint(_ message: ChatMessage) -> Bool {
+        guard message.role == "user", let content = message.content else { return false }
+        return content.hasPrefix(checkpointHeader)
+    }
+
+    internal static func renderTranscript(initialUserContext: String, slice: [ChatMessage]) -> String {
+        var parts: [String] = []
+        if !initialUserContext.isEmpty {
+            parts.append("INITIAL USER GOAL:\n\(initialUserContext)")
+        }
+        parts.append("EVENTS TO SUMMARIZE:")
+        for (idx, msg) in slice.enumerated() {
+            if isCheckpoint(msg) {
+                parts.append("<PREVIOUS_SUMMARY>\n\(msg.content ?? "")\n</PREVIOUS_SUMMARY>")
+                continue
+            }
+            var entry = "<EVENT id=\"\(idx + 1)\" role=\"\(msg.role)\""
+            if let name = msg.name {
+                entry += " tool=\"\(name)\""
+            }
+            entry += ">\n"
+            if let content = msg.content, !content.isEmpty {
+                entry += content + "\n"
+            }
+            if let calls = msg.tool_calls, !calls.isEmpty {
+                for call in calls {
+                    entry += "ToolCall: \(call.function.name)(\(call.function.arguments))\n"
+                }
+            }
+            entry += "</EVENT>"
+            parts.append(entry)
+        }
+        return parts.joined(separator: "\n\n")
+    }
+}
+
+// MARK: - Hybrid Compaction (Observation Masking + Deferred LLM-Summary)
+
+/// Configuration for the Hybrid context compaction strategy (Section 5.3 of arXiv:2508.21433v3).
+///
+/// Combines rolling-window Observation Masking (`W = 10`) on every turn with deferred
+/// `LLM-Summary` (`N = 43, M = 10`) as a ceiling on unbounded trajectory growth.
+/// When `LLM-Summary` triggers, the **unmasked** canonical messages are passed to the summarizer.
+public struct HybridCompactionConfig: Codable, Sendable, Equatable {
+    public var masking: ObservationMaskingConfig
+    public var summary: LLMSummaryConfig
+
+    public init(
+        masking: ObservationMaskingConfig = ObservationMaskingConfig(window: ObservationMaskingConfig.defaultWindow),
+        summary: LLMSummaryConfig = LLMSummaryConfig(
+            accumulateTurns: LLMSummaryConfig.defaultHybridAccumulateTurns,
+            tailTurns: LLMSummaryConfig.defaultTailTurns
+        )
+    ) {
+        self.masking = masking
+        self.summary = summary
+    }
+
+    public init(
+        maskWindow: Int = ObservationMaskingConfig.defaultWindow,
+        minCharactersToMask: Int = 0,
+        exemptToolNames: Set<String> = [AgentSkill.loadToolName],
+        accumulateTurns: Int = LLMSummaryConfig.defaultHybridAccumulateTurns,
+        tailTurns: Int = LLMSummaryConfig.defaultTailTurns,
+        summarizerModel: String? = nil,
+        customPrompt: String? = nil
+    ) {
+        self.masking = ObservationMaskingConfig(
+            window: maskWindow,
+            minCharactersToMask: minCharactersToMask,
+            exemptToolNames: exemptToolNames
+        )
+        self.summary = LLMSummaryConfig(
+            accumulateTurns: accumulateTurns,
+            tailTurns: tailTurns,
+            summarizerModel: summarizerModel,
+            customPrompt: customPrompt
+        )
+    }
+}
+
+/// Concrete compactor implementing Hybrid Observation Masking + LLM Summarization.
+public struct HybridCompactor: AgentContextCompactor, Codable, Sendable, Equatable {
+    public var config: HybridCompactionConfig
+
+    public init(config: HybridCompactionConfig = HybridCompactionConfig()) {
+        self.config = config
+    }
+
+    public func compact(_ messages: [ChatMessage]) -> [ChatMessage] {
+        ObservationMaskingCompactor(config: config.masking).compact(messages)
+    }
+
+    public func prepareTurn(
+        messages: [ChatMessage],
+        model: String,
+        connection: LLMSnapshot,
+        llm: any AgentLLMClient
+    ) async throws -> AgentCompactionResult {
+        // Step 1: Run LLM-Summary over the UNMASKED canonical messages if the N + M turn threshold is reached.
+        let summaryResult = try await LLMSummaryCompactor(config: config.summary).prepareTurn(
+            messages: messages,
+            model: model,
+            connection: connection,
+            llm: llm
+        )
+
+        // Step 2: Apply rolling-window Observation Masking to the resulting canonical messages for the request.
+        let maskedRequestMessages = ObservationMaskingCompactor(config: config.masking)
+            .compact(summaryResult.canonicalMessages)
+
+        return AgentCompactionResult(
+            canonicalMessages: summaryResult.canonicalMessages,
+            requestMessages: maskedRequestMessages,
+            spend: summaryResult.spend
+        )
+    }
+}
+
+// MARK: - Unified Strategy Enum
+
+/// Built-in context compaction strategies that can be configured on an agent loop
+/// or toggled at runtime.
+public enum AgentCompactionStrategy: AgentContextCompactor, Codable, Sendable, Equatable {
+    /// Raw agent baseline: retains all messages and tool observations in full.
+    case none
+    /// Rolling-window environment Observation Masking (`f_mask(τ, M)`).
+    case observationMasking(ObservationMaskingConfig)
+    /// Trajectory folding via an LLM summarizer (`LLM-Summary`) after `N + M` turns.
+    case llmSummary(LLMSummaryConfig)
+    /// Hybrid strategy combining immediate Observation Masking (`W`) with deferred `LLM-Summary` (`N, M`).
+    case hybrid(HybridCompactionConfig)
+
+    /// Convenience factory for Observation Masking with default or custom parameters.
+    public static func observationMasking(
+        window: Int = ObservationMaskingConfig.defaultWindow,
+        minCharactersToMask: Int = 0,
+        exemptToolNames: Set<String> = [AgentSkill.loadToolName]
+    ) -> AgentCompactionStrategy {
+        .observationMasking(
+            ObservationMaskingConfig(
+                window: window,
+                minCharactersToMask: minCharactersToMask,
+                exemptToolNames: exemptToolNames
+            )
+        )
+    }
+
+    /// Convenience factory for LLM-Summary with default (`N = 21, M = 10`) or custom parameters.
+    public static func llmSummary(
+        accumulateTurns: Int = LLMSummaryConfig.defaultAccumulateTurns,
+        tailTurns: Int = LLMSummaryConfig.defaultTailTurns,
+        summarizerModel: String? = nil,
+        customPrompt: String? = nil
+    ) -> AgentCompactionStrategy {
+        .llmSummary(
+            LLMSummaryConfig(
+                accumulateTurns: accumulateTurns,
+                tailTurns: tailTurns,
+                summarizerModel: summarizerModel,
+                customPrompt: customPrompt
+            )
+        )
+    }
+
+    /// Convenience factory for Hybrid Observation Masking + LLM-Summary with default
+    /// (`W = 10, N = 43, M = 10`) or custom parameters.
+    public static func hybrid(
+        maskWindow: Int = ObservationMaskingConfig.defaultWindow,
+        minCharactersToMask: Int = 0,
+        exemptToolNames: Set<String> = [AgentSkill.loadToolName],
+        accumulateTurns: Int = LLMSummaryConfig.defaultHybridAccumulateTurns,
+        tailTurns: Int = LLMSummaryConfig.defaultTailTurns,
+        summarizerModel: String? = nil,
+        customPrompt: String? = nil
+    ) -> AgentCompactionStrategy {
+        .hybrid(
+            HybridCompactionConfig(
+                maskWindow: maskWindow,
+                minCharactersToMask: minCharactersToMask,
+                exemptToolNames: exemptToolNames,
+                accumulateTurns: accumulateTurns,
+                tailTurns: tailTurns,
+                summarizerModel: summarizerModel,
+                customPrompt: customPrompt
+            )
+        )
+    }
+
+    public func compact(_ messages: [ChatMessage]) -> [ChatMessage] {
+        switch self {
+        case .none:
+            return messages
+        case .observationMasking(let config):
+            return ObservationMaskingCompactor(config: config).compact(messages)
+        case .llmSummary(let config):
+            return LLMSummaryCompactor(config: config).compact(messages)
+        case .hybrid(let config):
+            return HybridCompactor(config: config).compact(messages)
+        }
+    }
+
+    public func prepareTurn(
+        messages: [ChatMessage],
+        model: String,
+        connection: LLMSnapshot,
+        llm: any AgentLLMClient
+    ) async throws -> AgentCompactionResult {
+        switch self {
+        case .none:
+            return AgentCompactionResult(canonicalMessages: messages, requestMessages: messages, spend: .zero)
+        case .observationMasking(let config):
+            return try await ObservationMaskingCompactor(config: config).prepareTurn(
+                messages: messages,
+                model: model,
+                connection: connection,
+                llm: llm
+            )
+        case .llmSummary(let config):
+            return try await LLMSummaryCompactor(config: config).prepareTurn(
+                messages: messages,
+                model: model,
+                connection: connection,
+                llm: llm
+            )
+        case .hybrid(let config):
+            return try await HybridCompactor(config: config).prepareTurn(
+                messages: messages,
+                model: model,
+                connection: connection,
+                llm: llm
+            )
+        }
+    }
+}
