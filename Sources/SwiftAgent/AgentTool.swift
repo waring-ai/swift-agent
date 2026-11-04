@@ -39,14 +39,26 @@ public protocol AgentTool: Sendable {
 /// iteration allows an agent (such as the Workbench Companion) to call a navigation
 /// tool like `open_project` and immediately see the new view's tools, skills, and
 /// updated system state on its very next step.
+///
+/// `context()` is the system prompt as its sections, which the loop renders
+/// and describes in each request's metadata; by default it is
+/// `systemPrompt()` as one literal section. A provider that builds its
+/// prompt from sections implements `context()`, and returns
+/// `await context().render()` from `systemPrompt()` for callers that want the
+/// text alone.
 public protocol AgentToolProvider: Sendable {
     func systemPrompt() async -> String
+    func context() async -> AgentContext
     func availableTools() async -> [AgentToolDefinition]
     func availableSkills() async -> [AgentSkill]
     func execute(name: String, arguments: JSONValue) async throws -> String
 }
 
 public extension AgentToolProvider {
+    func context() async -> AgentContext {
+        AgentContext(literal: await systemPrompt())
+    }
+
     func availableSkills() async -> [AgentSkill] {
         []
     }
@@ -54,18 +66,31 @@ public extension AgentToolProvider {
 
 /// A static composition of `AgentTool` and `AgentSkill` instances conforming to `AgentToolProvider`.
 public struct StaticAgentToolProvider: AgentToolProvider {
-    public var baseSystemPrompt: String
+    public var baseContext: AgentContext
     public var tools: [any AgentTool]
     public var skills: [AgentSkill]
 
+    public var baseSystemPrompt: String {
+        get { baseContext.render() }
+        set { baseContext = AgentContext(literal: newValue) }
+    }
+
     public init(systemPrompt: String, tools: [any AgentTool], skills: [AgentSkill] = []) {
-        self.baseSystemPrompt = systemPrompt
+        self.init(context: AgentContext(literal: systemPrompt), tools: tools, skills: skills)
+    }
+
+    public init(context: AgentContext, tools: [any AgentTool], skills: [AgentSkill] = []) {
+        self.baseContext = context
         self.tools = tools
         self.skills = skills
     }
 
     public func systemPrompt() async -> String {
-        baseSystemPrompt
+        baseContext.render()
+    }
+
+    public func context() async -> AgentContext {
+        baseContext
     }
 
     public func availableSkills() async -> [AgentSkill] {

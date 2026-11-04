@@ -484,4 +484,77 @@ final class SwiftAgentTests: XCTestCase {
         XCTAssertNil(decoded.metadata)
         XCTAssertEqual(decoded.model, "m")
     }
+
+    // MARK: - Structured context
+
+    func testTemplateRendersNamedParametersAndRecordsWhereTheyLanded() {
+        let template = PromptTemplate(key: "memories", version: "2", text: "Café notes:\n{memories}\nJSON: {\"a\": 1} {missing} {memories}")
+        let section = ContextSection(id: "master.memories", kind: .memory, template: template, parameters: [
+            .list("memories", ["- one", "- twö"]),
+            .text("unused", "kept for analytics")
+        ])
+        XCTAssertEqual(section.text, "Café notes:\n- one\n- twö\nJSON: {\"a\": 1} {missing} - one\n- twö")
+        XCTAssertEqual(section.placements.map(\.name), ["memories", "memories"])
+        let utf8 = Array(section.text.utf8)
+        for placement in section.placements {
+            let value = String(decoding: utf8[placement.start..<(placement.start + placement.length)], as: UTF8.self)
+            XCTAssertEqual(value, "- one\n- twö")
+        }
+        XCTAssertEqual(section.parameters.first?.items, 2)
+        XCTAssertEqual(section.unreferencedParameters.map(\.name), ["unused"])
+        XCTAssertEqual(template.placeholders, ["memories", "missing"])
+    }
+
+    func testContextRendersSectionsInOrderAndSkipsEmptyOnes() {
+        let context = AgentContext([
+            ContextSection(id: "role", kind: .instructions, stability: .fixed, text: "You are a planner."),
+            ContextSection(id: "empty", kind: .state, text: ""),
+            ContextSection(id: "notes", kind: .memory, template: PromptTemplate(key: "notes", text: "## Notes\n{notes}"),
+                           parameters: [.text("notes", "ünïcode")])
+        ])
+        let (text, segments) = context.rendered(message: 0)
+        XCTAssertEqual(text, context.render())
+        XCTAssertEqual(text, "You are a planner.\n\n## Notes\nünïcode")
+        XCTAssertEqual(segments.map(\.section.id), ["role", "notes"])
+        XCTAssertEqual(segments.map(\.start), [0, "You are a planner.\n\n".utf8.count])
+        let manifest = ContextManifest(segments: segments)
+        XCTAssertEqual(manifest.validated(against: [ChatMessage(role: "system", content: text)]), manifest)
+        XCTAssertEqual(manifest.validated(against: [ChatMessage(role: "system", content: "Rewritten. " + text)]).segments.count, 0)
+        XCTAssertEqual(AgentContext(literal: "Plain.").render(), "Plain.")
+    }
+
+    func testAgentLoopDescribesContextSectionsSkillsAndSummaries() async throws {
+        let llm = AttributionLLMClient()
+        let context = AgentContext([
+            ContextSection(id: "role", kind: .instructions, stability: .fixed, text: "You plan."),
+            ContextSection(id: "board", kind: .state, stability: .turn,
+                           template: PromptTemplate(key: "board", version: "1", text: "Cards: {cards}"),
+                           parameters: [.list("cards", ["a", "b"], separator: ", ")])
+        ])
+        let skill = AgentSkill(id: "plan", name: "Planning", description: "How to plan.", instructions: "Plan well.")
+        let checkpoint = ChatMessage(role: "user", content: "\(LLMSummaryCompactor.checkpointHeader)\nEarlier work.")
+        _ = try await AgentLoop.runConversationalTurn(
+            history: [ChatMessage(role: "user", content: "Start"), checkpoint],
+            userPrompt: "Go",
+            model: "test-model",
+            connection: LLMSnapshot(baseURL: "https://example.com", apiKey: "test"),
+            llm: llm,
+            provider: StaticAgentToolProvider(context: context, tools: [EchoTool()], skills: [skill]),
+            agent: AgentIdentity(id: "planner", name: "Planner")
+        )
+
+        let recorded = await llm.requests
+        let first = try XCTUnwrap(recorded.first)
+        let manifest = try XCTUnwrap(first.metadata?.context)
+        XCTAssertEqual(manifest.segments.map(\.section.id), ["role", "board", "skills", "summary"])
+        XCTAssertEqual(manifest.segments.map(\.message), [0, 0, 0, 2])
+        XCTAssertEqual(manifest.validated(against: first.messages), manifest)
+        XCTAssertEqual(first.messages.first?.content, StaticAgentToolProvider(context: context, tools: []).baseSystemPrompt
+                       + "\n\n" + AgentSkill.systemPromptSection(for: [skill]))
+        XCTAssertEqual(manifest.segments[1].section.template?.key, "board")
+        XCTAssertEqual(manifest.segments[1].section.text, "Cards: a, b")
+
+        let json = String(decoding: try JSONEncoder().encode(first), as: UTF8.self)
+        XCTAssertFalse(json.contains("segments"))
+    }
 }

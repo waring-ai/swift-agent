@@ -71,6 +71,9 @@ public enum AgentLoop {
     /// Every request the turn makes, compaction included, carries
     /// `AgentRequestMetadata` naming `agent`, one turn ID and its round, for
     /// clients that attribute requests (see `ChatCompletionRequest.metadata`).
+    /// Turn requests also carry a `ContextManifest`: where each section of the
+    /// provider's `context()`, the skills catalogue and any summary checkpoint
+    /// sit in the request's messages.
     public static func runConversationalTurn(
         history: [ChatMessage],
         userPrompt: String,
@@ -106,18 +109,15 @@ public enum AgentLoop {
             }
             iterations += 1
 
-            let baseSystemText = await provider.systemPrompt()
+            var context = await provider.context()
             let skills = await provider.availableSkills()
             let skillTool = AgentSkillTool(skills: skills)
 
-            let systemText: String = {
-                let skillSection = AgentSkill.systemPromptSection(for: skills)
-                guard !skillSection.isEmpty else { return baseSystemText }
-                if baseSystemText.contains("AVAILABLE SKILLS:") {
-                    return baseSystemText
-                }
-                return baseSystemText.isEmpty ? skillSection : "\(baseSystemText)\n\n\(skillSection)"
-            }()
+            let skillSection = AgentSkill.systemPromptSection(for: skills)
+            if !skillSection.isEmpty, !context.sections.contains(where: { $0.text.contains("AVAILABLE SKILLS:") }) {
+                context.append(ContextSection(id: "skills", kind: .skills, title: "Skills", stability: .session, text: skillSection))
+            }
+            let (systemText, systemSegments) = context.rendered(message: 0)
 
             var toolDefs = await provider.availableTools()
             if !skills.isEmpty, !toolDefs.contains(where: { $0.name == AgentSkill.loadToolName }) {
@@ -142,10 +142,18 @@ public enum AgentLoop {
             }
 
             var requestMessages: [ChatMessage] = []
+            var manifest = ContextManifest()
             if !systemText.isEmpty {
                 requestMessages.append(ChatMessage(role: "system", content: systemText))
+                manifest.segments = systemSegments
             }
-            requestMessages.append(contentsOf: compactionResult.requestMessages)
+            for message in compactionResult.requestMessages {
+                if LLMSummaryCompactor.isCheckpoint(message), let content = message.content {
+                    manifest.add(ContextSection(id: "summary", kind: .summary, title: "Summary of earlier history",
+                                                stability: .session, text: content), message: requestMessages.count)
+                }
+                requestMessages.append(message)
+            }
 
             let request = ChatCompletionRequest(
                 model: model,
@@ -154,7 +162,7 @@ public enum AgentLoop {
                 tool_choice: chatTools.isEmpty ? nil : .string("auto"),
                 temperature: temperature,
                 usage: connection.requestProviderCost ? UsageRequest() : nil,
-                metadata: AgentRequestMetadata(agent: agent, turnID: turnID, round: iterations, purpose: .turn)
+                metadata: AgentRequestMetadata(agent: agent, turnID: turnID, round: iterations, purpose: .turn, context: manifest)
             )
 
             let response = try await llm.complete(request, connection: connection)

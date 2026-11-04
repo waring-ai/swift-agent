@@ -35,19 +35,22 @@ public enum AgentRequestPurpose: String, Sendable, Equatable, Codable {
 
 /// Attribution for one request. `turnID` is shared by every request of one
 /// `AgentLoop.runConversationalTurn` call, including its compaction calls;
-/// `round` counts the turn's model rounds from 1.
+/// `round` counts the turn's model rounds from 1. `context` describes the
+/// sections the request's messages were built from (see `AgentContext`).
 public struct AgentRequestMetadata: Sendable, Equatable, Codable {
     public var agent: AgentIdentity?
     public var turnID: String?
     public var round: Int?
     public var purpose: AgentRequestPurpose
+    public var context: ContextManifest?
 
     public init(agent: AgentIdentity? = nil, turnID: String? = nil, round: Int? = nil,
-                purpose: AgentRequestPurpose = .turn) {
+                purpose: AgentRequestPurpose = .turn, context: ContextManifest? = nil) {
         self.agent = agent
         self.turnID = turnID
         self.round = round
         self.purpose = purpose
+        self.context = context
     }
 }
 
