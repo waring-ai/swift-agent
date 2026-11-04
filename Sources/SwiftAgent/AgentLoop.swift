@@ -183,12 +183,20 @@ public enum AgentLoop {
 
                 for call in calls {
                     if Task.isCancelled { throw AgentLoopError.cancelled }
-                    let args = JSONValue.parse(call.function.arguments) ?? .object([:])
+                    // Some providers send "" for a call with no arguments; anything
+                    // else that fails to parse is reported back rather than run.
+                    let rawArgs = call.function.arguments
+                    let parsedArgs = rawArgs.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        ? .object([:]) : JSONValue.parse(rawArgs)
+                    let args = parsedArgs ?? .string(rawArgs)
                     await observer.onToolCallStart?(call.function.name, args)
                     let callStart = clock.now
 
                     let result: String
-                    if call.function.name == AgentSkill.loadToolName, !skills.isEmpty {
+                    if parsedArgs == nil {
+                        result = "ERROR: Arguments for '\(call.function.name)' were not valid JSON, so the tool was not run. "
+                            + "Retry with a JSON object matching its parameters. Received: \(summarize(rawArgs, limit: 200))"
+                    } else if call.function.name == AgentSkill.loadToolName, !skills.isEmpty {
                         do {
                             result = try await skillTool.call(name: call.function.name, arguments: args)
                         } catch {

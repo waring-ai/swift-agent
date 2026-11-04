@@ -76,6 +76,26 @@ private actor AttributionLLMClient: AgentLLMClient {
     }
 }
 
+/// Answers the first round with one malformed and one empty-argument call to
+/// `echo`, then a reply.
+private actor MalformedArgumentsLLMClient: AgentLLMClient {
+    private(set) var requests: [ChatCompletionRequest] = []
+
+    func complete(_ request: ChatCompletionRequest, connection: LLMSnapshot) async throws -> ChatCompletionResponse {
+        requests.append(request)
+        if requests.count == 1 {
+            return ChatCompletionResponse(choices: [Choice(message: ChatMessage(
+                role: "assistant",
+                tool_calls: [
+                    ToolCall(id: "call-bad", function: FunctionCall(name: "echo", arguments: #"{"text": "unterminated"#)),
+                    ToolCall(id: "call-empty", function: FunctionCall(name: "echo", arguments: ""))
+                ]
+            ))])
+        }
+        return ChatCompletionResponse(choices: [Choice(message: ChatMessage(role: "assistant", content: "done"))])
+    }
+}
+
 private struct EchoTool: AgentTool {
     let id = "echo"
     var definitions: [AgentToolDefinition] {
@@ -158,6 +178,28 @@ final class SwiftAgentTests: XCTestCase {
 
         let toolResultMessage = requests.last?.messages.first(where: { $0.role == "tool" })?.content ?? ""
         XCTAssertTrue(toolResultMessage.contains("Use add_node and add_edge."))
+    }
+
+    func testAgentLoopReportsMalformedToolArgumentsWithoutRunningTool() async throws {
+        let llm = MalformedArgumentsLLMClient()
+        let result = try await AgentLoop.runConversationalTurn(
+            history: [],
+            userPrompt: "Echo something",
+            model: "test-model",
+            connection: LLMSnapshot(baseURL: "https://example.com", apiKey: "test"),
+            llm: llm,
+            provider: StaticAgentToolProvider(systemPrompt: "", tools: [EchoTool()])
+        )
+
+        XCTAssertEqual(result.reply, "done")
+        let toolResults = Dictionary(uniqueKeysWithValues: result.messages
+            .filter { $0.role == "tool" }
+            .map { ($0.tool_call_id ?? "", $0.content ?? "") })
+        let bad = toolResults["call-bad"] ?? ""
+        XCTAssertTrue(bad.hasPrefix("ERROR:"))
+        XCTAssertTrue(bad.contains("not valid JSON"))
+        XCTAssertTrue(bad.contains("unterminated"))
+        XCTAssertEqual(toolResults["call-empty"], "echoed")
     }
 
     func testObservationMaskingMasksTurnsOlderThanWindow() {
