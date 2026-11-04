@@ -1,0 +1,65 @@
+//
+//  AgentMetadata.swift
+//  SwiftAgent
+//
+//  Who is asking, and why: the attribution an agent loop puts on each LLM
+//  request so a client that can carry it (such as Agent Portal's) can track
+//  requests per agent, per turn, and tell compaction apart from turn work.
+//
+
+import Foundation
+
+/// An agent as hosts name it. `id` is stable across turns and app launches
+/// (a card id, a persona), so analytics can follow one agent over time;
+/// `name` is what people see. `parentID` names the agent that spawned this
+/// one, for sub-agents.
+public struct AgentIdentity: Sendable, Equatable, Hashable, Codable {
+    public var id: String
+    public var name: String
+    public var parentID: String?
+
+    public init(id: String, name: String, parentID: String? = nil) {
+        self.id = id
+        self.name = name
+        self.parentID = parentID
+    }
+}
+
+/// Why an agent made a request.
+public enum AgentRequestPurpose: String, Sendable, Equatable, Codable {
+    /// A model round of the agent's own turn: reasoning and tool calls.
+    case turn
+    /// Context compaction, such as an LLM summary of older history.
+    case compaction
+}
+
+/// Attribution for one request. `turnID` is shared by every request of one
+/// `AgentLoop.runConversationalTurn` call, including its compaction calls;
+/// `round` counts the turn's model rounds from 1.
+public struct AgentRequestMetadata: Sendable, Equatable, Codable {
+    public var agent: AgentIdentity?
+    public var turnID: String?
+    public var round: Int?
+    public var purpose: AgentRequestPurpose
+
+    public init(agent: AgentIdentity? = nil, turnID: String? = nil, round: Int? = nil,
+                purpose: AgentRequestPurpose = .turn) {
+        self.agent = agent
+        self.turnID = turnID
+        self.round = round
+        self.purpose = purpose
+    }
+}
+
+/// Stamps requests that carry no metadata yet, so calls a compactor makes on
+/// the loop's behalf are attributed to the turn they serve.
+struct AttributingLLMClient: AgentLLMClient {
+    let base: any AgentLLMClient
+    let metadata: AgentRequestMetadata
+
+    func complete(_ request: ChatCompletionRequest, connection: LLMSnapshot) async throws -> ChatCompletionResponse {
+        var request = request
+        if request.metadata == nil { request.metadata = metadata }
+        return try await base.complete(request, connection: connection)
+    }
+}

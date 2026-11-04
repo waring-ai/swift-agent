@@ -248,15 +248,24 @@ public struct ChatCompletionRequest: Codable, Sendable {
     public var tool_choice: JSONValue?
     public var temperature: Double?
     public var usage: UsageRequest?
+    /// Which agent is asking and why. Never encoded: it is for clients that
+    /// carry attribution on their own channel, not for the HTTP wire.
+    public var metadata: AgentRequestMetadata?
+
+    private enum CodingKeys: String, CodingKey {
+        case model, messages, tools, tool_choice, temperature, usage
+    }
 
     public init(model: String, messages: [ChatMessage], tools: [ChatTool]? = nil,
-                tool_choice: JSONValue? = nil, temperature: Double? = nil, usage: UsageRequest? = nil) {
+                tool_choice: JSONValue? = nil, temperature: Double? = nil, usage: UsageRequest? = nil,
+                metadata: AgentRequestMetadata? = nil) {
         self.model = model
         self.messages = messages
         self.tools = tools
         self.tool_choice = tool_choice
         self.temperature = temperature
         self.usage = usage
+        self.metadata = metadata
     }
 }
 

@@ -54,6 +54,47 @@ private actor MockSummaryLLMClient: AgentLLMClient {
     }
 }
 
+/// Answers turn rounds with one tool call, then a reply; answers anything
+/// else (a compactor's own call) with a summary.
+private actor AttributionLLMClient: AgentLLMClient {
+    private(set) var requests: [ChatCompletionRequest] = []
+    private var turnRounds = 0
+
+    func complete(_ request: ChatCompletionRequest, connection: LLMSnapshot) async throws -> ChatCompletionResponse {
+        requests.append(request)
+        guard request.tools != nil else {
+            return ChatCompletionResponse(choices: [Choice(message: ChatMessage(role: "assistant", content: "summary"))])
+        }
+        turnRounds += 1
+        if turnRounds == 1 {
+            return ChatCompletionResponse(choices: [Choice(message: ChatMessage(
+                role: "assistant",
+                tool_calls: [ToolCall(id: "call-1", function: FunctionCall(name: "echo", arguments: "{}"))]
+            ))])
+        }
+        return ChatCompletionResponse(choices: [Choice(message: ChatMessage(role: "assistant", content: "done"))])
+    }
+}
+
+private struct EchoTool: AgentTool {
+    let id = "echo"
+    var definitions: [AgentToolDefinition] {
+        [AgentToolDefinition(name: "echo", description: "Echo.", parameters: .object(["type": .string("object")]))]
+    }
+    func call(name: String, arguments: JSONValue) async throws -> String { "echoed" }
+}
+
+/// Makes one call of its own through the loop's client before every round.
+private struct CallingCompactor: AgentContextCompactor {
+    func compact(_ messages: [ChatMessage]) -> [ChatMessage] { messages }
+    func prepareTurn(messages: [ChatMessage], model: String, connection: LLMSnapshot,
+                     llm: any AgentLLMClient) async throws -> AgentCompactionResult {
+        _ = try await llm.complete(ChatCompletionRequest(model: model, messages: [ChatMessage(role: "user", content: "summarize")]),
+                                   connection: connection)
+        return AgentCompactionResult(canonicalMessages: messages, requestMessages: messages)
+    }
+}
+
 final class SwiftAgentTests: XCTestCase {
     func testJSONValueRoundTrip() {
         let value: JSONValue = .object(["hello": .string("world"), "count": .int(3)])
@@ -380,5 +421,67 @@ final class SwiftAgentTests: XCTestCase {
         XCTAssertEqual(stepB.canonicalMessages.count, 4)
         XCTAssertTrue(LLMSummaryCompactor.isCheckpoint(stepB.canonicalMessages[1]))
         XCTAssertEqual(stepB.requestMessages[3].content, "Unmasked secret detail 2\nSecond line 2")
+    }
+
+    func testAgentLoopAttributesTurnAndCompactionRequests() async throws {
+        let llm = AttributionLLMClient()
+        let agent = AgentIdentity(id: "agent-1", name: "Planner", parentID: "root")
+        _ = try await AgentLoop.runConversationalTurn(
+            history: [],
+            userPrompt: "Go",
+            model: "test-model",
+            compaction: CallingCompactor(),
+            connection: LLMSnapshot(baseURL: "https://example.com", apiKey: "test"),
+            llm: llm,
+            provider: StaticAgentToolProvider(systemPrompt: "System.", tools: [EchoTool()]),
+            agent: agent
+        )
+
+        let requests = await llm.requests
+        XCTAssertEqual(requests.map { $0.metadata?.purpose }, [.compaction, .turn, .compaction, .turn])
+        XCTAssertEqual(requests.map { $0.metadata?.round }, [1, 1, 2, 2])
+        XCTAssertTrue(requests.allSatisfy { $0.metadata?.agent == agent })
+        let turnIDs = Set(requests.compactMap { $0.metadata?.turnID })
+        XCTAssertEqual(turnIDs.count, 1)
+
+        // Without an agent the turn is still numbered, so clients can group its rounds.
+        let anonymous = AttributionLLMClient()
+        let second = try await AgentLoop.runConversationalTurn(
+            history: [],
+            userPrompt: "Again",
+            model: "test-model",
+            connection: LLMSnapshot(baseURL: "https://example.com", apiKey: "test"),
+            llm: anonymous,
+            provider: StaticAgentToolProvider(systemPrompt: "System.", tools: [EchoTool()])
+        )
+        XCTAssertEqual(second.reply, "done")
+        let anonymousRequests = await anonymous.requests
+        XCTAssertTrue(anonymousRequests.allSatisfy { $0.metadata?.agent == nil && $0.metadata?.turnID != nil })
+        XCTAssertFalse(turnIDs.contains(anonymousRequests.first?.metadata?.turnID ?? ""))
+    }
+
+    func testAgentLoopLeavesCompactorMetadataInPlace() async throws {
+        let llm = AttributionLLMClient()
+        let preset = AgentRequestMetadata(agent: AgentIdentity(id: "summarizer", name: "Summarizer"), purpose: .compaction)
+        let client = AttributingLLMClient(base: llm, metadata: AgentRequestMetadata(purpose: .turn))
+        var request = ChatCompletionRequest(model: "m", messages: [])
+        request.metadata = preset
+        _ = try await client.complete(request, connection: LLMSnapshot(baseURL: "", apiKey: ""))
+        let recorded = await llm.requests
+        XCTAssertEqual(recorded.first?.metadata, preset)
+    }
+
+    func testRequestMetadataIsNeverEncoded() throws {
+        let request = ChatCompletionRequest(
+            model: "m",
+            messages: [ChatMessage(role: "user", content: "hi")],
+            metadata: AgentRequestMetadata(agent: AgentIdentity(id: "a", name: "A"), turnID: "t", round: 1)
+        )
+        let json = String(decoding: try JSONEncoder().encode(request), as: UTF8.self)
+        XCTAssertFalse(json.contains("metadata"))
+        XCTAssertFalse(json.contains("turnID"))
+        let decoded = try JSONDecoder().decode(ChatCompletionRequest.self, from: Data(json.utf8))
+        XCTAssertNil(decoded.metadata)
+        XCTAssertEqual(decoded.model, "m")
     }
 }

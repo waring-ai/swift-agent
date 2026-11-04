@@ -67,6 +67,10 @@ public enum AgentLoop {
     /// Runs a conversational turn against `provider`, dynamically refreshing
     /// the system prompt, skills, and tool definitions before each LLM completion
     /// so view-navigation tools immediately take effect mid-turn.
+    ///
+    /// Every request the turn makes, compaction included, carries
+    /// `AgentRequestMetadata` naming `agent`, one turn ID and its round, for
+    /// clients that attribute requests (see `ChatCompletionRequest.metadata`).
     public static func runConversationalTurn(
         history: [ChatMessage],
         userPrompt: String,
@@ -76,10 +80,12 @@ public enum AgentLoop {
         connection: LLMSnapshot,
         llm: any AgentLLMClient,
         provider: any AgentToolProvider,
-        observer: AgentLoopObserver = AgentLoopObserver()
+        observer: AgentLoopObserver = AgentLoopObserver(),
+        agent: AgentIdentity? = nil
     ) async throws -> AgentTurnResult {
         let clock = ContinuousClock()
         let start = clock.now
+        let turnID = UUID().uuidString
 
         var messages = history.filter { $0.role != "system" }
         messages.append(ChatMessage(role: "user", content: userPrompt))
@@ -123,7 +129,9 @@ public enum AgentLoop {
                 messages: messages,
                 model: model,
                 connection: connection,
-                llm: llm
+                llm: AttributingLLMClient(base: llm, metadata: AgentRequestMetadata(
+                    agent: agent, turnID: turnID, round: iterations, purpose: .compaction
+                ))
             )
             messages = compactionResult.canonicalMessages
             if !compactionResult.spend.isEmpty {
@@ -145,7 +153,8 @@ public enum AgentLoop {
                 tools: chatTools.isEmpty ? nil : chatTools,
                 tool_choice: chatTools.isEmpty ? nil : .string("auto"),
                 temperature: temperature,
-                usage: connection.requestProviderCost ? UsageRequest() : nil
+                usage: connection.requestProviderCost ? UsageRequest() : nil,
+                metadata: AgentRequestMetadata(agent: agent, turnID: turnID, round: iterations, purpose: .turn)
             )
 
             let response = try await llm.complete(request, connection: connection)
