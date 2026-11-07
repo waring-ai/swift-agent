@@ -168,7 +168,7 @@ public struct ObservationMaskingCompactor: AgentContextCompactor, Codable, Senda
             }
 
             let placeholder = Self.placeholder(for: content)
-            guard placeholder.count < content.count || config.minCharactersToMask == 0 else {
+            guard placeholder.count < content.count else {
                 compacted.append(msg)
                 continue
             }
@@ -313,11 +313,20 @@ public struct LLMSummaryCompactor: AgentContextCompactor, Codable, Sendable, Equ
             )
         }
 
-        // Determine the slice boundary: keep the trailing `tailTurns` turns intact.
+        // Determine the slice boundary: keep the trailing `tailTurns` turns intact,
+        // and never fold trailing user messages that follow the last tool-calling turn.
         let tailStartTurnPos = turnStartIndices.count - config.tailTurns
         let sliceEndExclusive: Int
         if config.tailTurns == 0 {
-            sliceEndExclusive = messages.count
+            var end = messages.count
+            if let lastTurnStart = turnStartIndices.last {
+                while end > lastTurnStart,
+                      messages[end - 1].role == "user",
+                      !Self.isCheckpoint(messages[end - 1]) {
+                    end -= 1
+                }
+            }
+            sliceEndExclusive = end
         } else {
             sliceEndExclusive = turnStartIndices[tailStartTurnPos]
         }
@@ -367,6 +376,14 @@ public struct LLMSummaryCompactor: AgentContextCompactor, Codable, Sendable, Equ
         let summarySpend = Pricing.spend(model: summaryModel, usage: response.usage, prices: connection.prices)
         let summaryBody = (response.choices.first?.message.content ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        guard !summaryBody.isEmpty else {
+            return AgentCompactionResult(
+                canonicalMessages: messages,
+                requestMessages: messages,
+                spend: summarySpend
+            )
+        }
 
         let checkpointMessage = ChatMessage(
             role: "user",

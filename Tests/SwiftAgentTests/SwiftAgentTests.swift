@@ -96,6 +96,39 @@ private actor MalformedArgumentsLLMClient: AgentLLMClient {
     }
 }
 
+private actor ScriptedLLMClient: AgentLLMClient {
+    var responses: [ChatCompletionResponse]
+    private(set) var requests: [ChatCompletionRequest] = []
+
+    init(_ responses: [ChatCompletionResponse]) {
+        self.responses = responses
+    }
+
+    func complete(_ request: ChatCompletionRequest, connection: LLMSnapshot) async throws -> ChatCompletionResponse {
+        requests.append(request)
+        if responses.isEmpty {
+            return ChatCompletionResponse(choices: [])
+        }
+        return responses.removeFirst()
+    }
+}
+
+/// Always returns a tool call so the loop keeps iterating until stopped.
+private actor InfiniteToolLLMClient: AgentLLMClient {
+    let usage: Usage?
+    init(usage: Usage? = nil) { self.usage = usage }
+
+    func complete(_ request: ChatCompletionRequest, connection: LLMSnapshot) async throws -> ChatCompletionResponse {
+        ChatCompletionResponse(
+            choices: [Choice(message: ChatMessage(
+                role: "assistant",
+                tool_calls: [ToolCall(id: "c", function: FunctionCall(name: "echo", arguments: "{}"))]
+            ))],
+            usage: usage
+        )
+    }
+}
+
 private struct EchoTool: AgentTool {
     let id = "echo"
     var definitions: [AgentToolDefinition] {
@@ -104,38 +137,218 @@ private struct EchoTool: AgentTool {
     func call(name: String, arguments: JSONValue) async throws -> String { "echoed" }
 }
 
+private struct ThrowingTool: AgentTool {
+    struct CustomFailure: Error, CustomStringConvertible {
+        var description: String { "boom" }
+    }
+    let id = "throwing"
+    let cancelInstead: Bool
+    var definitions: [AgentToolDefinition] {
+        [AgentToolDefinition(name: "fail_tool", description: "Fails.", parameters: .object(["type": .string("object")]))]
+    }
+    func call(name: String, arguments: JSONValue) async throws -> String {
+        if cancelInstead { throw CancellationError() }
+        throw CustomFailure()
+    }
+}
+
+private struct DefaultProtocolProvider: AgentToolProvider {
+    let prompt: String
+    func systemPrompt() async -> String { prompt }
+    func availableTools() async -> [AgentToolDefinition] { [] }
+    func execute(name: String, arguments: JSONValue) async throws -> String { "unavailable" }
+}
+
 /// Makes one call of its own through the loop's client before every round.
 private struct CallingCompactor: AgentContextCompactor {
+    var spend: Spend = .zero
     func compact(_ messages: [ChatMessage]) -> [ChatMessage] { messages }
     func prepareTurn(messages: [ChatMessage], model: String, connection: LLMSnapshot,
                      llm: any AgentLLMClient) async throws -> AgentCompactionResult {
         _ = try await llm.complete(ChatCompletionRequest(model: model, messages: [ChatMessage(role: "user", content: "summarize")]),
                                    connection: connection)
-        return AgentCompactionResult(canonicalMessages: messages, requestMessages: messages)
+        return AgentCompactionResult(canonicalMessages: messages, requestMessages: messages, spend: spend)
     }
 }
 
 final class SwiftAgentTests: XCTestCase {
-    func testJSONValueRoundTrip() {
-        let value: JSONValue = .object(["hello": .string("world"), "count": .int(3)])
-        XCTAssertEqual(value["hello"]?.stringValue, "world")
+    // MARK: - JSONValue, Wire Types, Spend & Pricing
+
+    func testJSONValueRoundTrip() throws {
+        let value: JSONValue = .object([
+            "null": .null,
+            "bool": .bool(true),
+            "int": .int(3),
+            "double": .double(4.5),
+            "hello": .string("world"),
+            "array": .array([.int(1), .bool(false)])
+        ])
+        let data = try JSONEncoder().encode(value)
+        let decoded = try JSONDecoder().decode(JSONValue.self, from: data)
+        XCTAssertEqual(decoded, value)
+
+        XCTAssertEqual(decoded["hello"]?.stringValue, "world")
+        XCTAssertNil(decoded["int"]?.stringValue)
+        XCTAssertEqual(decoded["bool"]?.boolValue, true)
+        XCTAssertNil(decoded["hello"]?.boolValue)
+        XCTAssertEqual(decoded["int"]?.doubleValue, 3.0)
+        XCTAssertEqual(decoded["double"]?.doubleValue, 4.5)
+        XCTAssertNil(decoded["hello"]?.doubleValue)
+        XCTAssertEqual(decoded["array"]?.arrayValue, [.int(1), .bool(false)])
+        XCTAssertNil(decoded["hello"]?.arrayValue)
+        XCTAssertNotNil(decoded.objectValue)
+        XCTAssertNil(JSONValue.null.objectValue)
+        XCTAssertNil(JSONValue.null["missing"])
+        XCTAssertNil(JSONValue.parse("not valid json"))
     }
 
+    func testJSONValueDisplayAndPrettyText() {
+        XCTAssertEqual(JSONValue.null.displayText, "")
+        XCTAssertEqual(JSONValue.bool(false).displayText, "false")
+        XCTAssertEqual(JSONValue.int(42).displayText, "42")
+        XCTAssertEqual(JSONValue.double(1.5).displayText, "1.5")
+        XCTAssertEqual(JSONValue.string("raw").displayText, "raw")
+        XCTAssertTrue(JSONValue.array([.int(1)]).displayText.contains("1"))
+        XCTAssertTrue(JSONValue.object(["k": .string("a/b")]).displayText.contains("a/b"))
+
+        XCTAssertEqual(JSONValue.array([]).prettyText(), "[]")
+        XCTAssertEqual(JSONValue.object([:]).prettyText(), "{}")
+        XCTAssertEqual(JSONValue.double(.infinity).prettyText(), "null")
+        XCTAssertEqual(JSONValue.double(10.0).prettyText(), "10")
+        XCTAssertEqual(JSONValue.double(10.25).prettyText(), "10.25")
+
+        let escaped = JSONValue.string("quote:\" slash:\\ nl:\n cr:\r tab:\t ctrl:\u{0007}").prettyText()
+        XCTAssertEqual(escaped, #""quote:\" slash:\\ nl:\n cr:\r tab:\t ctrl:\u0007""#)
+
+        let ordered = JSONValue.object([
+            "z": .int(1),
+            "a": .array([.null, .bool(true), .bool(false)]),
+            "m": .string("first")
+        ]).prettyText(keyOrder: ["m", "missing"])
+        let expected = """
+        {
+          "m": "first",
+          "a": [
+            null,
+            true,
+            false
+          ],
+          "z": 1
+        }
+        """
+        XCTAssertEqual(ordered, expected)
+    }
+
+    func testSpendAndPricingCalculations() {
+        XCTAssertTrue(Spend.zero.isEmpty)
+        XCTAssertEqual(Spend.zero.tokensText, "—")
+        XCTAssertEqual(Spend.zero.costText, "—")
+
+        let unpriced = Pricing.spend(model: "unknown", usage: Usage(prompt_tokens: 100, completion_tokens: 50), prices: [:])
+        XCTAssertTrue(unpriced.flyingBlind)
+        XCTAssertFalse(unpriced.priced)
+        XCTAssertEqual(unpriced.totalTokens, 150)
+        XCTAssertEqual(unpriced.costText, "—")
+        XCTAssertFalse(unpriced.tokensText.isEmpty)
+
+        let reported = Pricing.spend(model: "m", usage: Usage(total_tokens: 1200, cost: 0.00042), prices: [:])
+        XCTAssertTrue(reported.priced)
+        XCTAssertFalse(reported.flyingBlind)
+        XCTAssertEqual(reported.costText, "$0.00042")
+
+        let prices: [String: ModelPrice] = [
+            "openai/gpt-4o": ModelPrice(inputPer1M: 2.0, outputPer1M: 8.0),
+            "zero-model": ModelPrice(inputPer1M: 0, outputPer1M: 0)
+        ]
+        XCTAssertFalse(prices["zero-model"]!.isSet)
+        XCTAssertNotNil(Pricing.lookup(model: "openai/gpt-4o", in: prices))
+        XCTAssertNotNil(Pricing.lookup(model: "OPENAI/GPT-4O", in: prices))
+        XCTAssertNotNil(Pricing.lookup(model: "gpt-4o", in: prices))
+        XCTAssertNotNil(Pricing.lookup(model: "other-org/gpt-4o", in: prices))
+        XCTAssertNil(Pricing.lookup(model: "claude-3", in: prices))
+
+        let splitSpend = Pricing.spend(
+            model: "gpt-4o",
+            usage: Usage(prompt_tokens: 500_000, completion_tokens: 250_000),
+            prices: prices
+        )
+        XCTAssertEqual(splitSpend.usd, 3.0, accuracy: 1e-9)
+        XCTAssertEqual(splitSpend.costText, "$3.000")
+
+        let totalOnlySpend = Pricing.spend(
+            model: "gpt-4o",
+            usage: Usage(total_tokens: 1_000_000),
+            prices: prices
+        )
+        XCTAssertEqual(totalOnlySpend.usd, 2.0, accuracy: 1e-9)
+
+        var accumulated = Spend.zero
+        accumulated += splitSpend
+        let combined = Spend.sum([accumulated, unpriced])
+        XCTAssertEqual(combined.calls, 2)
+        XCTAssertEqual(combined.unpricedCalls, 1)
+        XCTAssertTrue(combined.priced)
+        XCTAssertFalse(combined.flyingBlind)
+    }
+
+    func testErrorDescriptionsAndWireModels() {
+        XCTAssertTrue(LLMError.notConfigured.description.contains("not set"))
+        XCTAssertTrue(LLMError.badURL.description.contains("Invalid LLM base URL"))
+        XCTAssertEqual(LLMError.api(429, "Rate limit").description, "LLM error 429: Rate limit")
+        XCTAssertEqual(LLMError.badResponse("").description, "Malformed response from the LLM endpoint.")
+        XCTAssertEqual(LLMError.badResponse("bad json").description, "Malformed response from the LLM endpoint: bad json")
+
+        XCTAssertEqual(AgentLoopError.cancelled.description, "Cancelled.")
+        XCTAssertEqual(AgentLoopError.budgetExceeded("Cap hit").description, "Cap hit")
+        XCTAssertEqual(AgentLoopError.emptyResponse.description, "The model returned no response choices.")
+
+        let trace = ToolCallTrace(name: "t", argsSummary: "a", resultSummary: "r", ms: "0.1s")
+        XCTAssertEqual(trace.name, "t")
+        XCTAssertEqual(LLMProvider.allCases, [.agentPortal, .openAICompatible])
+        XCTAssertTrue(UsageRequest().include)
+    }
+
+    // MARK: - Skills & Tool Providers
+
     func testAgentSkillToolLoadsSkillAndListsAvailableSkills() async throws {
-        let skill = AgentSkill(
+        let emptyTool = AgentSkillTool(skills: [])
+        XCTAssertTrue(emptyTool.definitions.isEmpty)
+        XCTAssertEqual(AgentSkill.systemPromptSection(for: []), "")
+
+        let skill1 = AgentSkill(
             id: "build-workflow",
             name: "Building Workflows",
             description: "How to build workflows.",
             instructions: "Step 1: Add nodes.\nStep 2: Add edges."
         )
-        let tool = AgentSkillTool(skills: [skill])
+        let duplicateSkill = AgentSkill(
+            id: "build-workflow",
+            name: "Duplicate",
+            description: "Ignored duplicate id.",
+            instructions: "Ignored."
+        )
+        let tool = AgentSkillTool(skills: [skill1, duplicateSkill])
+        XCTAssertEqual(tool.id, "skill_loader")
         XCTAssertEqual(tool.definitions.map(\.name), [AgentSkill.loadToolName])
+        XCTAssertEqual(tool.definitions.first?.id, AgentSkill.loadToolName)
 
-        let loaded = try await tool.call(
+        let loadedByID = try await tool.call(
             name: AgentSkill.loadToolName,
             arguments: .object(["skill": .string("build-workflow")])
         )
-        XCTAssertTrue(loaded.contains("Step 1: Add nodes."))
+        XCTAssertTrue(loadedByID.contains("Step 1: Add nodes."))
+
+        let loadedByCaseInsensitiveName = try await tool.call(
+            name: AgentSkill.loadToolName,
+            arguments: .object(["skill": .string("  building workflows ")])
+        )
+        XCTAssertTrue(loadedByCaseInsensitiveName.contains("Step 1: Add nodes."))
+
+        let wrongToolName = try await tool.call(name: "other_tool", arguments: .object([:]))
+        XCTAssertTrue(wrongToolName.contains("unknown skill tool 'other_tool'"))
+
+        let emptySkillArg = try await tool.call(name: AgentSkill.loadToolName, arguments: .object(["skill": .string("   ")]))
+        XCTAssertTrue(emptySkillArg.contains("`skill` is required"))
 
         let missing = try await tool.call(
             name: AgentSkill.loadToolName,
@@ -143,6 +356,30 @@ final class SwiftAgentTests: XCTestCase {
         )
         XCTAssertTrue(missing.contains("Error: unknown skill"))
     }
+
+    func testStaticAndDefaultAgentToolProviders() async throws {
+        let skill = AgentSkill(id: "s1", name: "Skill 1", description: "Desc", instructions: "Body")
+        var staticProvider = StaticAgentToolProvider(systemPrompt: "Initial", tools: [EchoTool()], skills: [skill])
+        XCTAssertEqual(staticProvider.baseSystemPrompt, "Initial")
+        staticProvider.baseSystemPrompt = "Updated"
+        let currentPrompt = await staticProvider.systemPrompt()
+        XCTAssertEqual(currentPrompt, "Updated")
+
+        let echoOut = try await staticProvider.execute(name: "echo", arguments: .object([:]))
+        XCTAssertEqual(echoOut, "echoed")
+        let skillOut = try await staticProvider.execute(name: AgentSkill.loadToolName, arguments: .object(["skill": .string("s1")]))
+        XCTAssertTrue(skillOut.contains("Body"))
+        let unknownOut = try await staticProvider.execute(name: "nonexistent", arguments: .object([:]))
+        XCTAssertEqual(unknownOut, "ERROR: nonexistent is not an available tool.")
+
+        let defaultProvider = DefaultProtocolProvider(prompt: "Default prompt")
+        let defaultCtx = await defaultProvider.context()
+        XCTAssertEqual(defaultCtx.render(), "Default prompt")
+        let defaultSkills = await defaultProvider.availableSkills()
+        XCTAssertTrue(defaultSkills.isEmpty)
+    }
+
+    // MARK: - AgentLoop
 
     func testAgentLoopProgressiveDisclosureLoadsSkillInConversationalTurn() async throws {
         let skill = AgentSkill(
@@ -158,11 +395,11 @@ final class SwiftAgentTests: XCTestCase {
         )
         let llm = MockAgentLLMClient()
         let result = try await AgentLoop.runConversationalTurn(
-            history: [],
+            history: [ChatMessage(role: "system", content: "Old system prompt to strip")],
             userPrompt: "Help me build a workflow",
             model: "test-model",
             temperature: 0.2,
-            connection: LLMSnapshot(baseURL: "https://example.com", apiKey: "test"),
+            connection: LLMSnapshot(baseURL: "https://example.com", apiKey: "test", requestProviderCost: true),
             llm: llm,
             provider: provider
         )
@@ -171,6 +408,7 @@ final class SwiftAgentTests: XCTestCase {
         XCTAssertEqual(result.toolCalls.map(\.name), [AgentSkill.loadToolName])
         let requests = await llm.requests
         XCTAssertEqual(requests.count, 2)
+        XCTAssertEqual(requests.first?.usage?.include, true)
         let firstSystem = requests.first?.messages.first?.content ?? ""
         XCTAssertTrue(firstSystem.contains("Base system prompt."))
         XCTAssertTrue(firstSystem.contains("`build-workflow`"))
@@ -201,6 +439,176 @@ final class SwiftAgentTests: XCTestCase {
         XCTAssertTrue(bad.contains("unterminated"))
         XCTAssertEqual(toolResults["call-empty"], "echoed")
     }
+
+    func testAgentLoopHandlesUnavailableAndThrowingToolsAndObserverCallbacks() async throws {
+        let llm = ScriptedLLMClient([
+            ChatCompletionResponse(choices: [Choice(message: ChatMessage(
+                role: "assistant",
+                tool_calls: [
+                    ToolCall(id: "c1", function: FunctionCall(name: "namespace__fail_tool", arguments: "{}")),
+                    ToolCall(id: "c2", function: FunctionCall(name: "not_allowed", arguments: "{}"))
+                ]
+            ))]),
+            ChatCompletionResponse(choices: [Choice(message: ChatMessage(role: "assistant", content: "  recovered \n"))])
+        ])
+        let provider = StaticAgentToolProvider(
+            systemPrompt: "",
+            tools: [
+                AgentToolWrapper(name: "namespace__fail_tool", tool: ThrowingTool(cancelInstead: false))
+            ]
+        )
+
+        actor Recorder {
+            var started: [String] = []
+            var completed: [ToolCallTrace] = []
+            var spends: [Spend] = []
+            func recordStart(_ name: String) { started.append(name) }
+            func recordComplete(_ trace: ToolCallTrace) { completed.append(trace) }
+            func recordSpend(_ spend: Spend) { spends.append(spend) }
+        }
+        let recorder = Recorder()
+        let observer = AgentLoopObserver(
+            checkBudget: { nil },
+            onSpend: { spend in await recorder.recordSpend(spend); return nil },
+            onToolCallStart: { name, _ in await recorder.recordStart(name) },
+            onToolCallComplete: { trace in await recorder.recordComplete(trace) }
+        )
+
+        let result = try await AgentLoop.runConversationalTurn(
+            history: [],
+            userPrompt: "Test errors",
+            model: "test-model",
+            connection: LLMSnapshot(baseURL: "https://example.com", apiKey: "test"),
+            llm: llm,
+            provider: provider,
+            observer: observer
+        )
+
+        XCTAssertEqual(result.reply, "recovered")
+        let started = await recorder.started
+        let completed = await recorder.completed
+        let spends = await recorder.spends
+        XCTAssertEqual(started, ["namespace__fail_tool", "not_allowed"])
+        XCTAssertEqual(completed.map(\.name), ["fail_tool", "not_allowed"])
+        XCTAssertEqual(spends.count, 2)
+
+        let toolMessages = result.messages.filter { $0.role == "tool" }
+        XCTAssertEqual(toolMessages.count, 2)
+        XCTAssertTrue(toolMessages[0].content?.contains("ERROR: boom") == true)
+        XCTAssertTrue(toolMessages[1].content?.contains("is not available in the current view") == true)
+    }
+
+    func testAgentLoopErrorConditionsAndBudgetEnforcement() async throws {
+        let conn = LLMSnapshot(baseURL: "https://example.com", apiKey: "test")
+        let provider = StaticAgentToolProvider(systemPrompt: "", tools: [EchoTool()])
+
+        // 1. Empty choices -> AgentLoopError.emptyResponse
+        do {
+            _ = try await AgentLoop.runConversationalTurn(
+                history: [],
+                userPrompt: "Hi",
+                model: "m",
+                connection: conn,
+                llm: ScriptedLLMClient([ChatCompletionResponse(choices: [])]),
+                provider: provider
+            )
+            XCTFail("Expected emptyResponse")
+        } catch let error as AgentLoopError {
+            if case .emptyResponse = error {} else { XCTFail("Unexpected \(error)") }
+        }
+
+        // 2. checkBudget callback -> budgetExceeded
+        do {
+            _ = try await AgentLoop.runConversationalTurn(
+                history: [],
+                userPrompt: "Hi",
+                model: "m",
+                connection: conn,
+                llm: ScriptedLLMClient([]),
+                provider: provider,
+                observer: AgentLoopObserver(checkBudget: { "Pre-round budget exceeded" })
+            )
+            XCTFail("Expected budgetExceeded")
+        } catch let error as AgentLoopError {
+            XCTAssertEqual(error.description, "Pre-round budget exceeded")
+        }
+
+        // 3. Compaction onSpend callback -> budgetExceeded
+        do {
+            _ = try await AgentLoop.runConversationalTurn(
+                history: [],
+                userPrompt: "Hi",
+                model: "m",
+                compaction: CallingCompactor(spend: Spend(totalTokens: 10, usd: 0.01, calls: 1, unpricedCalls: 0)),
+                connection: conn,
+                llm: AttributionLLMClient(),
+                provider: provider,
+                observer: AgentLoopObserver(onSpend: { _ in "Compaction budget exceeded" })
+            )
+            XCTFail("Expected budgetExceeded")
+        } catch let error as AgentLoopError {
+            XCTAssertEqual(error.description, "Compaction budget exceeded")
+        }
+
+        // 4. Turn response onSpend callback -> budgetExceeded
+        do {
+            _ = try await AgentLoop.runConversationalTurn(
+                history: [],
+                userPrompt: "Hi",
+                model: "m",
+                connection: conn,
+                llm: ScriptedLLMClient([ChatCompletionResponse(choices: [Choice(message: ChatMessage(role: "assistant", content: "ok"))])]),
+                provider: provider,
+                observer: AgentLoopObserver(onSpend: { _ in "Turn spend cap reached" })
+            )
+            XCTFail("Expected budgetExceeded")
+        } catch let error as AgentLoopError {
+            XCTAssertEqual(error.description, "Turn spend cap reached")
+        }
+
+        // 5. Blind iteration ceiling -> budgetExceeded after 60 unpriced calls
+        do {
+            _ = try await AgentLoop.runConversationalTurn(
+                history: [],
+                userPrompt: "Loop forever",
+                model: "unpriced-model",
+                connection: conn,
+                llm: InfiniteToolLLMClient(),
+                provider: provider
+            )
+            XCTFail("Expected blindIterationCeiling budgetExceeded")
+        } catch let error as AgentLoopError {
+            XCTAssertTrue(error.description.contains("stopped after 60 tool calls"))
+        }
+
+        // 6. CancellationError from tool propagates out of loop
+        do {
+            _ = try await AgentLoop.runConversationalTurn(
+                history: [],
+                userPrompt: "Cancel",
+                model: "m",
+                connection: conn,
+                llm: ScriptedLLMClient([ChatCompletionResponse(choices: [Choice(message: ChatMessage(
+                    role: "assistant",
+                    tool_calls: [ToolCall(id: "c1", function: FunctionCall(name: "fail_tool", arguments: "{}"))]
+                ))])]),
+                provider: StaticAgentToolProvider(systemPrompt: "", tools: [ThrowingTool(cancelInstead: true)])
+            )
+            XCTFail("Expected CancellationError")
+        } catch is CancellationError {
+            // Expected
+        }
+    }
+
+    func testAgentLoopFormattingHelpers() {
+        XCTAssertEqual(AgentLoop.shortToolName("workbench__open_file"), "open_file")
+        XCTAssertEqual(AgentLoop.shortToolName("simple_tool"), "simple_tool")
+        XCTAssertEqual(AgentLoop.summarize("  hello   \n  world  ", limit: 20), "hello world")
+        XCTAssertEqual(AgentLoop.summarize("hello world", limit: 5), "hello…")
+        XCTAssertEqual(AgentLoop.formatDuration(.milliseconds(1500)), "1.5s")
+    }
+
+    // MARK: - Compaction Strategies
 
     func testObservationMaskingMasksTurnsOlderThanWindow() {
         var messages: [ChatMessage] = [
@@ -233,7 +641,6 @@ final class SwiftAgentTests: XCTestCase {
         let compacted = strategy.compact(messages)
 
         XCTAssertEqual(compacted.count, messages.count)
-        // User message and all assistant reasoning + tool_calls remain intact
         XCTAssertEqual(compacted[0].content, "Inspect the repo")
         for i in 0..<4 {
             let assistantMsg = compacted[1 + i * 2]
@@ -263,9 +670,9 @@ final class SwiftAgentTests: XCTestCase {
                     ToolCall(id: "c3", function: FunctionCall(name: AgentSkill.loadToolName, arguments: "{}"))
                 ]
             ),
-            ChatMessage(role: "tool", content: "Output A1\nOutput A2", tool_call_id: "c1", name: "read_a"),
-            ChatMessage(role: "tool", content: "Output B1", tool_call_id: "c2", name: "read_b"),
-            ChatMessage(role: "tool", content: "Skill instructions that stay unmasked", tool_call_id: "c3", name: AgentSkill.loadToolName),
+            ChatMessage(role: "tool", content: "Detailed output line A1 from read_a\nDetailed output line A2 from read_a", tool_call_id: "c1", name: "read_a"),
+            ChatMessage(role: "tool", content: "Detailed single-line output B1 from read_b that exceeds placeholder", tool_call_id: "c2", name: "read_b"),
+            ChatMessage(role: "tool", content: "Skill instructions that stay unmasked even when exceeding placeholder length", tool_call_id: "c3", name: AgentSkill.loadToolName),
             // Turn 1: latest turn
             ChatMessage(
                 role: "assistant",
@@ -284,9 +691,40 @@ final class SwiftAgentTests: XCTestCase {
         XCTAssertEqual(compacted[2].content, "Previous 2 lines omitted for brevity.")
         XCTAssertEqual(compacted[3].content, "Previous 1 line omitted for brevity.")
         // load_skill in Turn 0 is exempt and stays intact
-        XCTAssertEqual(compacted[4].content, "Skill instructions that stay unmasked")
+        XCTAssertEqual(compacted[4].content, "Skill instructions that stay unmasked even when exceeding placeholder length")
         // Turn 1 tool output is within the window and stays intact
         XCTAssertEqual(compacted[6].content, "Output C1\nOutput C2")
+    }
+
+    func testObservationMaskingEdgeCasesAndNeverExpandsShortOutputs() {
+        let defaultCompactor = ObservationMaskingCompactor(window: 1)
+        XCTAssertTrue(defaultCompactor.compact([]).isEmpty)
+
+        // Default compactor (minCharactersToMask == 0) still refuses to replace tiny outputs with a longer placeholder.
+        let tinyMessages: [ChatMessage] = [
+            ChatMessage(role: "assistant", tool_calls: [ToolCall(id: "t0", function: FunctionCall(name: "ping", arguments: "{}"))]),
+            ChatMessage(role: "tool", content: "ok", tool_call_id: "t0", name: "ping"),
+            ChatMessage(role: "assistant", tool_calls: [ToolCall(id: "t1", function: FunctionCall(name: "ping", arguments: "{}"))]),
+            ChatMessage(role: "tool", content: "pong", tool_call_id: "t1", name: "ping")
+        ]
+        XCTAssertEqual(defaultCompactor.compact(tinyMessages)[1].content, "ok")
+
+        // Orphan tool message at start + custom minCharactersToMask threshold
+        let thresholdCompactor = ObservationMaskingCompactor(window: 1, minCharactersToMask: 50)
+        let messages: [ChatMessage] = [
+            ChatMessage(role: "tool", content: String(repeating: "x", count: 45), tool_call_id: "orphan-1", name: "t"),
+            ChatMessage(role: "tool", content: String(repeating: "y", count: 80), tool_call_id: "orphan-2", name: "t"),
+            ChatMessage(
+                role: "assistant",
+                tool_calls: [ToolCall(id: "last", function: FunctionCall(name: "t", arguments: "{}"))]
+            ),
+            ChatMessage(role: "tool", content: "latest output", tool_call_id: "last", name: "t")
+        ]
+        let result = thresholdCompactor.compact(messages)
+        // 45 chars is > placeholder (36 chars) but <= minCharactersToMask (50) -> kept
+        XCTAssertEqual(result[0].content, String(repeating: "x", count: 45))
+        // 80 chars is > minCharactersToMask (50) and > placeholder -> masked
+        XCTAssertEqual(result[1].content, "Previous 1 line omitted for brevity.")
     }
 
     func testAgentLoopAppliesCompactionToRequestsWhilePreservingCanonicalHistory() async throws {
@@ -389,6 +827,55 @@ final class SwiftAgentTests: XCTestCase {
         XCTAssertEqual(summarized.canonicalMessages[2].content, "Step 2")
         XCTAssertEqual(summarized.canonicalMessages[3].content, "Detailed output for turn 2")
         XCTAssertEqual(summarized.spend.totalTokens, 25)
+
+        // Second checkpoint folding: add 2 more turns (now 3 turns after checkpoint) + a trailing user prompt with tailTurns = 0.
+        // Trailing user prompt must be preserved after the checkpoint rather than swallowed into the summary.
+        var secondWave = summarized.canonicalMessages
+        for i in 3..<5 {
+            secondWave.append(ChatMessage(
+                role: "assistant",
+                content: "Step \(i)",
+                tool_calls: [ToolCall(id: "call-\(i)", function: FunctionCall(name: "tool_\(i)", arguments: "{}"))]
+            ))
+            secondWave.append(ChatMessage(
+                role: "tool",
+                content: "Detailed output for turn \(i)",
+                tool_call_id: "call-\(i)",
+                name: "tool_\(i)"
+            ))
+        }
+        secondWave.append(ChatMessage(role: "user", content: "Active follow-up prompt"))
+
+        let refolded = try await LLMSummaryCompactor(
+            accumulateTurns: 2,
+            tailTurns: 0,
+            customPrompt: "Custom prompt"
+        ).prepareTurn(messages: secondWave, model: "agent-model", connection: connection, llm: summaryLLM)
+        XCTAssertEqual(refolded.canonicalMessages.count, 3)
+        XCTAssertEqual(refolded.canonicalMessages[0].content, "Original user goal")
+        XCTAssertTrue(LLMSummaryCompactor.isCheckpoint(refolded.canonicalMessages[1]))
+        XCTAssertEqual(refolded.canonicalMessages[2].content, "Active follow-up prompt")
+        let secondReq = await summaryLLM.requests.last
+        XCTAssertEqual(secondReq?.messages.first?.content, "Custom prompt")
+        XCTAssertTrue(secondReq?.messages.last?.content?.contains("<PREVIOUS_SUMMARY>") == true)
+        XCTAssertFalse(secondReq?.messages.last?.content?.contains("Active follow-up prompt") == true)
+
+        // Empty summarizer output must preserve original messages rather than discarding history.
+        let blankSummarizer = MockSummaryLLMClient(summaryText: "   \n  ")
+        let preservedOnBlank = try await LLMSummaryCompactor(
+            accumulateTurns: 2,
+            tailTurns: 0
+        ).prepareTurn(messages: messages, model: "agent-model", connection: connection, llm: blankSummarizer)
+        XCTAssertEqual(preservedOnBlank.canonicalMessages, messages)
+        XCTAssertEqual(preservedOnBlank.spend.totalTokens, 25)
+
+        let emptySummary = try await LLMSummaryCompactor().prepareTurn(
+            messages: [],
+            model: "agent-model",
+            connection: connection,
+            llm: summaryLLM
+        )
+        XCTAssertTrue(emptySummary.canonicalMessages.isEmpty)
     }
 
     func testHybridCompactionMasksImmediatelyAndSummarizesUnmaskedHistoryAtThreshold() async throws {
@@ -417,6 +904,9 @@ final class SwiftAgentTests: XCTestCase {
             accumulateTurns: 2,
             tailTurns: 1
         )
+        XCTAssertEqual(hybrid.compact(messages)[2].content, "Previous 2 lines omitted for brevity.")
+        XCTAssertEqual(AgentCompactionStrategy.none.compact(messages), messages)
+        XCTAssertEqual(AgentCompactionStrategy.llmSummary().compact(messages), messages)
 
         // Step A: At 2 turns (< N+M=3), LLM-Summary does not fire, but Observation Masking (W=1) masks turn 0 in requestMessages while keeping canonicalMessages unmasked.
         let stepA = try await hybrid.prepareTurn(
@@ -464,6 +954,8 @@ final class SwiftAgentTests: XCTestCase {
         XCTAssertTrue(LLMSummaryCompactor.isCheckpoint(stepB.canonicalMessages[1]))
         XCTAssertEqual(stepB.requestMessages[3].content, "Unmasked secret detail 2\nSecond line 2")
     }
+
+    // MARK: - Attribution & Metadata
 
     func testAgentLoopAttributesTurnAndCompactionRequests() async throws {
         let llm = AttributionLLMClient()
@@ -527,15 +1019,15 @@ final class SwiftAgentTests: XCTestCase {
         XCTAssertEqual(decoded.model, "m")
     }
 
-    // MARK: - Structured context
+    // MARK: - Structured Context
 
     func testTemplateRendersNamedParametersAndRecordsWhereTheyLanded() {
-        let template = PromptTemplate(key: "memories", version: "2", text: "Café notes:\n{memories}\nJSON: {\"a\": 1} {missing} {memories}")
+        let template = PromptTemplate(key: "memories", version: "2", text: "Café notes:\n{memories}\nJSON: {\"a\": 1} {missing} {memories} {unclosed")
         let section = ContextSection(id: "master.memories", kind: .memory, template: template, parameters: [
             .list("memories", ["- one", "- twö"]),
             .text("unused", "kept for analytics")
         ])
-        XCTAssertEqual(section.text, "Café notes:\n- one\n- twö\nJSON: {\"a\": 1} {missing} - one\n- twö")
+        XCTAssertEqual(section.text, "Café notes:\n- one\n- twö\nJSON: {\"a\": 1} {missing} - one\n- twö {unclosed")
         XCTAssertEqual(section.placements.map(\.name), ["memories", "memories"])
         let utf8 = Array(section.text.utf8)
         for placement in section.placements {
@@ -547,13 +1039,20 @@ final class SwiftAgentTests: XCTestCase {
         XCTAssertEqual(template.placeholders, ["memories", "missing"])
     }
 
-    func testContextRendersSectionsInOrderAndSkipsEmptyOnes() {
-        let context = AgentContext([
+    func testContextRendersSectionsInOrderAndSkipsEmptyOnes() throws {
+        var context = AgentContext([
             ContextSection(id: "role", kind: .instructions, stability: .fixed, text: "You are a planner."),
-            ContextSection(id: "empty", kind: .state, text: ""),
-            ContextSection(id: "notes", kind: .memory, template: PromptTemplate(key: "notes", text: "## Notes\n{notes}"),
-                           parameters: [.text("notes", "ünïcode")])
+            ContextSection(id: "empty", kind: .state, text: "")
         ])
+        XCTAssertFalse(context.isEmpty)
+        XCTAssertTrue(AgentContext([ContextSection(id: "e", kind: .state, text: "")]).isEmpty)
+
+        context = context.appending(ContextSection(
+            id: "notes",
+            kind: .memory,
+            template: PromptTemplate(key: "notes", text: "## Notes\n{notes}"),
+            parameters: [.text("notes", "ünïcode")]
+        ))
         let (text, segments) = context.rendered(message: 0)
         XCTAssertEqual(text, context.render())
         XCTAssertEqual(text, "You are a planner.\n\n## Notes\nünïcode")
@@ -563,6 +1062,10 @@ final class SwiftAgentTests: XCTestCase {
         XCTAssertEqual(manifest.validated(against: [ChatMessage(role: "system", content: text)]), manifest)
         XCTAssertEqual(manifest.validated(against: [ChatMessage(role: "system", content: "Rewritten. " + text)]).segments.count, 0)
         XCTAssertEqual(AgentContext(literal: "Plain.").render(), "Plain.")
+
+        let encodedKind = try JSONEncoder().encode(ContextSection.Kind.persona)
+        let decodedKind = try JSONDecoder().decode(ContextSection.Kind.self, from: encodedKind)
+        XCTAssertEqual(decodedKind, ContextSection.Kind(rawValue: "persona"))
     }
 
     func testAgentLoopDescribesContextSectionsSkillsAndSummaries() async throws {
@@ -598,5 +1101,17 @@ final class SwiftAgentTests: XCTestCase {
 
         let json = String(decoding: try JSONEncoder().encode(first), as: UTF8.self)
         XCTAssertFalse(json.contains("segments"))
+    }
+}
+
+private struct AgentToolWrapper: AgentTool {
+    let id = "wrapper"
+    let name: String
+    let tool: any AgentTool
+    var definitions: [AgentToolDefinition] {
+        [AgentToolDefinition(name: name, description: "Wrapped", parameters: .object(["type": .string("object")]))]
+    }
+    func call(name: String, arguments: JSONValue) async throws -> String {
+        try await tool.call(name: name, arguments: arguments)
     }
 }
