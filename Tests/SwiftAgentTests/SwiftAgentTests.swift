@@ -1102,6 +1102,128 @@ final class SwiftAgentTests: XCTestCase {
         let json = String(decoding: try JSONEncoder().encode(first), as: UTF8.self)
         XCTAssertFalse(json.contains("segments"))
     }
+
+    // MARK: - On-demand compaction
+
+    func testCompactNowFoldsBelowThresholdAndKeepsTrailingPrompt() async throws {
+        let messages = [
+            ChatMessage(role: "user", content: "Original goal"),
+            ChatMessage(role: "assistant", content: "First answer"),
+            ChatMessage(role: "user", content: "Follow-up"),
+            ChatMessage(role: "assistant", content: "Second answer"),
+            ChatMessage(role: "user", content: "Pending prompt")
+        ]
+        let llm = MockSummaryLLMClient(summaryText: "<COMPLETED>Answered twice</COMPLETED>")
+        let connection = LLMSnapshot(baseURL: "https://example.com", apiKey: "test")
+
+        // No tool-calling turns at all: prepareTurn would never fold this.
+        let result = try await LLMSummaryCompactor().compactNow(
+            messages: messages, model: "agent-model", connection: connection, llm: llm
+        )
+
+        XCTAssertEqual(result.canonicalMessages.map(\.content), [
+            "Original goal",
+            "\(LLMSummaryCompactor.checkpointHeader)\n<COMPLETED>Answered twice</COMPLETED>",
+            "Pending prompt"
+        ])
+        let prompt = await llm.requests.first?.messages.last?.content ?? ""
+        XCTAssertTrue(prompt.contains("Second answer"))
+        XCTAssertFalse(prompt.contains("Pending prompt"))
+        XCTAssertEqual(result.spend.totalTokens, 25)
+    }
+
+    func testCompactNowFoldsFromLastCheckpointAndSkipsWhenNothingNew() async throws {
+        let checkpoint = ChatMessage(role: "user", content: "\(LLMSummaryCompactor.checkpointHeader)\nOld summary")
+        let llm = MockSummaryLLMClient(summaryText: "New summary")
+        let connection = LLMSnapshot(baseURL: "https://example.com", apiKey: "test")
+
+        let folded = try await LLMSummaryCompactor().compactNow(
+            messages: [ChatMessage(role: "user", content: "Goal"), checkpoint, ChatMessage(role: "assistant", content: "Since")],
+            model: "agent-model", connection: connection, llm: llm
+        )
+        XCTAssertEqual(folded.canonicalMessages.map(\.content), [
+            "Goal", "\(LLMSummaryCompactor.checkpointHeader)\nNew summary"
+        ])
+        let prompt = await llm.requests.first?.messages.last?.content ?? ""
+        XCTAssertTrue(prompt.contains("<PREVIOUS_SUMMARY>"))
+
+        let unchanged = try await LLMSummaryCompactor().compactNow(
+            messages: [ChatMessage(role: "user", content: "Goal")],
+            model: "agent-model", connection: connection, llm: llm
+        )
+        XCTAssertEqual(unchanged.canonicalMessages.map(\.content), ["Goal"])
+        let requestCount = await llm.requests.count
+        XCTAssertEqual(requestCount, 1)
+    }
+
+    func testCompactionCanFoldTheInitialUserMessage() async throws {
+        let checkpoint = ChatMessage(role: "user", content: "\(LLMSummaryCompactor.checkpointHeader)\nOld summary")
+        let messages = [
+            ChatMessage(role: "user", content: "Original goal"),
+            checkpoint,
+            ChatMessage(role: "assistant", content: "Since"),
+            ChatMessage(role: "user", content: "Pending prompt")
+        ]
+        let llm = MockSummaryLLMClient(summaryText: "New summary")
+        let connection = LLMSnapshot(baseURL: "https://example.com", apiKey: "test")
+
+        let result = try await LLMSummaryCompactor(preservesInitialUserMessage: false).compactNow(
+            messages: messages, model: "agent-model", connection: connection, llm: llm
+        )
+
+        XCTAssertEqual(result.canonicalMessages.map(\.content), [
+            "\(LLMSummaryCompactor.checkpointHeader)\nNew summary",
+            "Pending prompt"
+        ])
+        let prompt = await llm.requests.first?.messages.last?.content ?? ""
+        XCTAssertFalse(prompt.contains("INITIAL USER GOAL"))
+        XCTAssertTrue(prompt.contains("Original goal"))
+        XCTAssertTrue(prompt.contains("<PREVIOUS_SUMMARY>"))
+        XCTAssertFalse(prompt.contains("Pending prompt"))
+    }
+
+    func testLLMSummaryConfigDecodesOlderEncodingsAsPreservingTheInitialUserMessage() throws {
+        let legacy = #"{"accumulateTurns":5,"tailTurns":2}"#
+        let decoded = try JSONDecoder().decode(LLMSummaryConfig.self, from: Data(legacy.utf8))
+        XCTAssertTrue(decoded.preservesInitialUserMessage)
+        XCTAssertEqual(decoded.accumulateTurns, 5)
+
+        let folding = LLMSummaryConfig(preservesInitialUserMessage: false)
+        let roundTripped = try JSONDecoder().decode(LLMSummaryConfig.self, from: JSONEncoder().encode(folding))
+        XCTAssertEqual(roundTripped, folding)
+    }
+
+    func testAgentLoopCompactUsesStrategySummarizerAndAttributesRequest() async throws {
+        let history = [
+            ChatMessage(role: "user", content: "Goal"),
+            ChatMessage(role: "assistant", content: "Read it", tool_calls: [
+                ToolCall(id: "c1", function: FunctionCall(name: "read", arguments: "{}"))
+            ]),
+            ChatMessage(role: "tool", content: String(repeating: "x", count: 500), tool_call_id: "c1", name: "read"),
+            ChatMessage(role: "assistant", content: "Done")
+        ]
+        let llm = MockSummaryLLMClient(summaryText: "Summary")
+        let connection = LLMSnapshot(baseURL: "https://example.com", apiKey: "test")
+        let agent = AgentIdentity(id: "chat", name: "Chat")
+
+        // Observation masking has no summarizer of its own, so the default one folds.
+        let result = try await AgentLoop.compact(
+            history: history,
+            model: "agent-model",
+            compaction: AgentCompactionStrategy.observationMasking(window: 0),
+            connection: connection,
+            llm: llm,
+            agent: agent
+        )
+
+        XCTAssertEqual(result.canonicalMessages.count, 2)
+        XCTAssertTrue(LLMSummaryCompactor.isCheckpoint(result.canonicalMessages[1]))
+        let requests = await llm.requests
+        let request = try XCTUnwrap(requests.first)
+        XCTAssertEqual(request.metadata?.purpose, .compaction)
+        XCTAssertEqual(request.metadata?.agent, agent)
+        XCTAssertNotNil(request.metadata?.turnID)
+    }
 }
 
 private struct AgentToolWrapper: AgentTool {

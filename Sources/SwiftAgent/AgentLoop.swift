@@ -264,3 +264,29 @@ public enum AgentLoop {
         return String(format: "%.1fs", seconds)
     }
 }
+
+public extension AgentLoop {
+    /// Compacts `history` now, between turns, with `compaction`'s summarizer (see
+    /// `AgentContextCompactor.compactNow`), whatever its turn thresholds. Pass the result's
+    /// `canonicalMessages` as the next turn's history.
+    ///
+    /// The summary request carries `AgentRequestMetadata` naming `agent` with the
+    /// `.compaction` purpose, as compaction within a turn does.
+    static func compact(
+        history: [ChatMessage],
+        model: String,
+        compaction: any AgentContextCompactor = AgentCompactionStrategy.none,
+        connection: LLMSnapshot,
+        llm: any AgentLLMClient,
+        agent: AgentIdentity? = nil
+    ) async throws -> AgentCompactionResult {
+        try await compaction.compactNow(
+            messages: history.filter { $0.role != "system" },
+            model: model,
+            connection: connection,
+            llm: AttributingLLMClient(base: llm, metadata: AgentRequestMetadata(
+                agent: agent, turnID: UUID().uuidString, purpose: .compaction
+            ))
+        )
+    }
+}
