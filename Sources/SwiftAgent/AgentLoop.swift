@@ -96,6 +96,8 @@ public enum AgentLoop {
         var spend = Spend.zero
         var traces: [ToolCallTrace] = []
         var iterations = 0
+        /// Tools whose provider reported them gone; left out of later rounds' definitions.
+        var withdrawn: Set<String> = []
 
         while true {
             if Task.isCancelled { throw AgentLoopError.cancelled }
@@ -119,7 +121,7 @@ public enum AgentLoop {
             }
             let (systemText, systemSegments) = context.rendered(message: 0)
 
-            var toolDefs = await provider.availableTools()
+            var toolDefs = await provider.availableTools().filter { !withdrawn.contains($0.name) }
             if !skills.isEmpty, !toolDefs.contains(where: { $0.name == AgentSkill.loadToolName }) {
                 toolDefs.append(contentsOf: skillTool.definitions)
             }
@@ -203,9 +205,15 @@ public enum AgentLoop {
                             if error is CancellationError { throw error }
                             result = "ERROR: \(error)"
                         }
+                    } else if withdrawn.contains(call.function.name) {
+                        result = "ERROR: \(AgentToolUnavailableError(name: call.function.name)) "
+                            + "It has been removed from your tools."
                     } else if allowedNames.contains(call.function.name) {
                         do {
                             result = try await provider.execute(name: call.function.name, arguments: args)
+                        } catch let error as AgentToolUnavailableError {
+                            withdrawn.insert(call.function.name)
+                            result = "ERROR: \(error) It has been removed from your tools."
                         } catch {
                             if error is CancellationError { throw error }
                             result = "ERROR: \(error)"

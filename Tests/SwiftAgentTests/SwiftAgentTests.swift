@@ -159,6 +159,19 @@ private struct DefaultProtocolProvider: AgentToolProvider {
     func execute(name: String, arguments: JSONValue) async throws -> String { "unavailable" }
 }
 
+/// Keeps listing `gone` after its tool went away, as a provider with a stale catalogue would.
+private actor GoneToolProvider: AgentToolProvider {
+    private(set) var executions = 0
+    func systemPrompt() async -> String { "" }
+    func availableTools() async -> [AgentToolDefinition] {
+        ["echo", "gone"].map { AgentToolDefinition(name: $0, description: "", parameters: .object(["type": .string("object")])) }
+    }
+    func execute(name: String, arguments: JSONValue) async throws -> String {
+        executions += 1
+        throw AgentToolUnavailableError(name: name, reason: "The server stopped.")
+    }
+}
+
 /// Makes one call of its own through the loop's client before every round.
 private struct CallingCompactor: AgentContextCompactor {
     var spend: Spend = .zero
@@ -496,6 +509,40 @@ final class SwiftAgentTests: XCTestCase {
         XCTAssertEqual(toolMessages.count, 2)
         XCTAssertTrue(toolMessages[0].content?.contains("ERROR: boom") == true)
         XCTAssertTrue(toolMessages[1].content?.contains("is not available in the current view") == true)
+    }
+
+    func testAgentLoopWithdrawsToolsTheProviderReportsGone() async throws {
+        let call = { (id: String) in
+            ChatCompletionResponse(choices: [Choice(message: ChatMessage(
+                role: "assistant",
+                tool_calls: [ToolCall(id: id, function: FunctionCall(name: "gone", arguments: "{}"))]
+            ))])
+        }
+        let llm = ScriptedLLMClient([
+            call("c1"),
+            call("c2"),
+            ChatCompletionResponse(choices: [Choice(message: ChatMessage(role: "assistant", content: "done"))])
+        ])
+        let provider = GoneToolProvider()
+
+        let result = try await AgentLoop.runConversationalTurn(
+            history: [],
+            userPrompt: "Use the tool",
+            model: "test-model",
+            connection: LLMSnapshot(baseURL: "https://example.com", apiKey: "test"),
+            llm: llm,
+            provider: provider
+        )
+
+        let requests = await llm.requests
+        XCTAssertEqual(requests.map { $0.tools?.map(\.function.name) ?? [] }, [["echo", "gone"], ["echo"], ["echo"]])
+        let executions = await provider.executions
+        XCTAssertEqual(executions, 1)
+        let toolMessages = result.messages.filter { $0.role == "tool" }
+        XCTAssertEqual(toolMessages.map(\.content), [
+            "ERROR: Tool 'gone' is no longer available: The server stopped. It has been removed from your tools.",
+            "ERROR: Tool 'gone' is no longer available. It has been removed from your tools."
+        ])
     }
 
     func testAgentLoopErrorConditionsAndBudgetEnforcement() async throws {

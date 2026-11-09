@@ -54,6 +54,23 @@ public protocol AgentToolProvider: Sendable {
     func execute(name: String, arguments: JSONValue) async throws -> String
 }
 
+/// Thrown by `AgentToolProvider.execute` when the tool it was asked to run has gone away, for instance because the
+/// server hosting it stopped. The loop reports this to the model and withdraws the tool for the rest of the turn, even
+/// while `availableTools()` still lists it, so the model stops calling it.
+public struct AgentToolUnavailableError: Error, Sendable, CustomStringConvertible {
+    public var name: String
+    public var reason: String?
+
+    public init(name: String, reason: String? = nil) {
+        self.name = name
+        self.reason = reason
+    }
+
+    public var description: String {
+        "Tool '\(name)' is no longer available" + (reason.map { ": \($0)" } ?? ".")
+    }
+}
+
 public extension AgentToolProvider {
     func context() async -> AgentContext {
         AgentContext(literal: await systemPrompt())
