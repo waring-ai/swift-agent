@@ -214,7 +214,7 @@ public struct ObservationMaskingCompactor: AgentContextCompactor, Codable, Senda
             }
 
             var masked = msg
-            masked.content = placeholder
+            masked.parts = [.text(placeholder)]
             compacted.append(masked)
         }
 
@@ -546,6 +546,13 @@ public struct LLMSummaryCompactor: AgentContextCompactor, Codable, Sendable, Equ
             if let content = msg.content, !content.isEmpty {
                 entry += content + "\n"
             }
+            for part in msg.parts ?? [] {
+                switch part {
+                case .text: continue
+                case .image(let attachment): entry += "[image: \(attachmentLabel(attachment))]\n"
+                case .file(let attachment): entry += "[file: \(attachmentLabel(attachment))]\n"
+                }
+            }
             if let calls = msg.tool_calls, !calls.isEmpty {
                 for call in calls {
                     entry += "ToolCall: \(call.function.name)(\(call.function.arguments))\n"
@@ -556,6 +563,16 @@ public struct LLMSummaryCompactor: AgentContextCompactor, Codable, Sendable, Equ
         }
         return parts.joined(separator: "\n\n")
     }
+
+    /// An attachment as the summarizer reads it: its name or media type, since
+    /// the summary request is text only.
+    private static func attachmentLabel(_ attachment: ChatAttachment) -> String {
+        [attachment.name, attachment.mimeType].compactMap { $0 }.joined(separator: ", ").nonEmpty ?? "attachment"
+    }
+}
+
+private extension String {
+    var nonEmpty: String? { isEmpty ? nil : self }
 }
 
 // MARK: - Hybrid Compaction (Observation Masking + Deferred LLM-Summary)

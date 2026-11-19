@@ -2,9 +2,10 @@
 //  AgentContext.swift
 //  SwiftAgent
 //
-//  An agent's prompt as the parts it is made of: named sections, each either
-//  literal text or a template with parameters. The loop renders the sections
-//  into the system message as before, and describes where each one landed in
+//  An agent's context as the parts it is made of: the prompt as named
+//  sections, each either literal text or a template with parameters, and the
+//  conversation as entries (see ContextEntry.swift). The loop renders the
+//  sections into the system message as before, and describes the context in
 //  the request's metadata, so clients that can carry it (such as Agent
 //  Portal's) can analyse what fills an agent's context and which template
 //  version produced it. The description never reaches the HTTP wire.
@@ -207,15 +208,46 @@ public struct ContextSection: Sendable, Equatable, Codable {
     }
 }
 
-/// An agent's prompt as its sections, rendered in order. Empty sections are
-/// left out, so a section that has nothing to say this time costs nothing.
+/// An agent's context: the prompt as its sections, and the conversation as
+/// its entries. Sections are rendered in order into the system message, and
+/// empty sections are left out, so a section that has nothing to say this time
+/// costs nothing. Entries only ever grow: compaction marks the ones it folds
+/// summarized and adds its summary where they were, so the context holds the
+/// whole conversation while `history` holds what the model is still sent.
+///
+/// `id` names the conversation for clients that follow it over many
+/// requests. A context that is only a prompt, such as the one an
+/// `AgentToolProvider` returns, has none.
 public struct AgentContext: Sendable, Equatable, Codable {
+    public var id: String?
     public var sections: [ContextSection]
     public var separator: String
+    public private(set) var entries: [ContextEntry]
 
     public init(_ sections: [ContextSection] = [], separator: String = "\n\n") {
+        self.init(id: nil, sections: sections, separator: separator, entries: [])
+    }
+
+    public init(id: String?, sections: [ContextSection] = [], separator: String = "\n\n", entries: [ContextEntry]) {
+        self.id = id
         self.sections = sections
         self.separator = separator
+        self.entries = entries
+    }
+
+    /// A conversation recorded as plain messages, as hosts kept it before
+    /// contexts held entries. System messages are left out, since the
+    /// sections stand for the prompt. Each entry's id is derived from its
+    /// message, so the same history read again yields the same ids.
+    public init(id: String? = nil, history: [ChatMessage]) {
+        var occurrences: [String: Int] = [:]
+        let entries = history.filter { $0.role != "system" }.map { message in
+            let digest = Self.digest(of: message)
+            let occurrence = occurrences[digest, default: 0]
+            occurrences[digest] = occurrence + 1
+            return ContextEntry(id: "m-\(digest)-\(occurrence)", message: message)
+        }
+        self.init(id: id, entries: entries)
     }
 
     /// A prompt that is one literal string, as `AgentToolProvider.systemPrompt()` returns.
@@ -223,7 +255,18 @@ public struct AgentContext: Sendable, Equatable, Codable {
         self.init([ContextSection(id: id, kind: kind, text: text)])
     }
 
+    /// Whether the prompt has nothing to say; entries don't count.
     public var isEmpty: Bool { sections.allSatisfy { $0.text.isEmpty } }
+
+    /// The conversation as the model is sent it: the active entries' messages, in order.
+    public var history: [ChatMessage] { entries.filter(\.isActive).map(\.message) }
+
+    /// What a request sends: the rendered prompt as a system message, when
+    /// there is one, then `history`.
+    public func window() -> [ChatMessage] {
+        let prompt = render()
+        return (prompt.isEmpty ? [] : [ChatMessage(role: "system", content: prompt)]) + history
+    }
 
     public mutating func append(_ section: ContextSection) {
         sections.append(section)
@@ -235,8 +278,150 @@ public struct AgentContext: Sendable, Equatable, Codable {
         return context
     }
 
+    /// Adds `message` to the end of the conversation. `section` describes a
+    /// message the host placed there itself, such as an update.
+    @discardableResult
+    public mutating func append(
+        _ message: ChatMessage,
+        turnID: String? = nil,
+        round: Int? = nil,
+        section: ContextSection? = nil
+    ) -> ContextEntry {
+        let entry = ContextEntry(message: message, turnID: turnID, round: round, section: section)
+        entries.append(entry)
+        return entry
+    }
+
+    /// What a tool call the conversation never answered is answered with by `answerPendingToolCalls()`.
+    public static let unansweredToolResult = "ERROR: The turn ended before this tool ran."
+
+    /// Answers each tool call of the latest assistant message that has no result yet, as a turn stopped mid-round
+    /// leaves them, so the conversation can go on: providers require every call to be answered before the next
+    /// message. Calls followed by anything but their results are left alone.
+    public mutating func answerPendingToolCalls(with content: String = Self.unansweredToolResult) {
+        let active = entries.filter(\.isActive)
+        guard let index = active.lastIndex(where: { $0.message.role == "assistant" && !($0.message.tool_calls ?? []).isEmpty }),
+              active[(index + 1)...].allSatisfy({ $0.message.role == "tool" }) else { return }
+        let caller = active[index]
+        let answered = Set(active[(index + 1)...].compactMap(\.message.tool_call_id))
+        for call in caller.message.tool_calls ?? [] where !answered.contains(call.id) {
+            append(ChatMessage(role: "tool", content: content, tool_call_id: call.id, name: call.function.name),
+                   turnID: caller.turnID, round: caller.round)
+        }
+    }
+
+    /// Takes on `canonical`, a compactor's rewrite of `history`, without
+    /// losing anything: messages it kept at either end keep their entries,
+    /// the entries in between are marked summarized, and the messages it put
+    /// in their place become new entries where they were. Any compactor
+    /// works, since only its output is compared.
+    public mutating func applyCompaction(_ canonical: [ChatMessage], turnID: String? = nil, round: Int? = nil) {
+        let active = entries.indices.filter { entries[$0].isActive }
+        let current = active.map { entries[$0].message }
+        guard current != canonical else { return }
+
+        let shorter = min(current.count, canonical.count)
+        var prefix = 0
+        while prefix < shorter, current[prefix] == canonical[prefix] {
+            prefix += 1
+        }
+        var suffix = 0
+        while suffix < shorter - prefix, current[current.count - 1 - suffix] == canonical[canonical.count - 1 - suffix] {
+            suffix += 1
+        }
+
+        let folded = active[prefix..<(current.count - suffix)]
+        let added = canonical[prefix..<(canonical.count - suffix)].map {
+            ContextEntry(message: $0, turnID: turnID, round: round)
+        }
+        let summaryID = (added.first { $0.kind == .summary } ?? added.first)?.id
+        for index in folded {
+            entries[index].state = .summarized(by: summaryID)
+        }
+        let insertion = folded.last.map { $0 + 1 } ?? (prefix < active.count ? active[prefix] : entries.count)
+        entries.insert(contentsOf: added, at: insertion)
+    }
+
     public func render() -> String {
         sections.filter { !$0.text.isEmpty }.map(\.text).joined(separator: separator)
+    }
+
+    /// One message a request sent: the entry it stands for, and the message
+    /// itself, which is the entry's own unless the request sent it rewritten.
+    public struct ProjectedMessage: Sendable, Equatable {
+        public var entry: ContextEntry
+        public var message: ChatMessage
+        public var isMasked: Bool
+
+        public init(entry: ContextEntry, message: ChatMessage, isMasked: Bool) {
+            self.entry = entry
+            self.message = message
+            self.isMasked = isMasked
+        }
+    }
+
+    /// The conversation as `window` sent it, in order; with no window, the
+    /// active entries as they are. Nil when the window doesn't fit this
+    /// context: a slot names an entry it doesn't have or one that isn't active,
+    /// names an entry twice, or puts in an entry's place a message of another
+    /// role or one that makes or answers different tool calls.
+    public func projected(_ window: ContextWindow?) -> [ProjectedMessage]? {
+        guard let window else {
+            return entries.filter(\.isActive).map { ProjectedMessage(entry: $0, message: $0.message, isMasked: false) }
+        }
+        var byID: [String: ContextEntry] = [:]
+        for entry in entries where byID[entry.id] == nil { byID[entry.id] = entry }
+        var seen: Set<String> = []
+        var projected: [ProjectedMessage] = []
+        for slot in window.slots {
+            guard let entry = byID[slot.entryID], entry.isActive, seen.insert(entry.id).inserted else { return nil }
+            let message = slot.projection ?? entry.message
+            guard Self.isSameShape(message, entry.message) else { return nil }
+            projected.append(ProjectedMessage(entry: entry, message: message, isMasked: slot.isMasked))
+        }
+        return projected
+    }
+
+    /// The messages of a request that sent `window`: the rendered prompt as a
+    /// system message, when there is one, then `projected(window)`. Nil when
+    /// the window doesn't fit this context.
+    public func messages(in window: ContextWindow?) -> [ChatMessage]? {
+        guard let projected = projected(window) else { return nil }
+        let prompt = render()
+        return (prompt.isEmpty ? [] : [ChatMessage(role: "system", content: prompt)]) + projected.map(\.message)
+    }
+
+    /// The active entry each of `projection`'s messages stands for, in order.
+    /// A message is the next entry as it is, or a later one as it is when the
+    /// projection left entries out, or the next entry rewritten without
+    /// changing what it is (see `isSameShape`). Nil when a message can't be
+    /// placed.
+    func align(_ projection: [ChatMessage]) -> [ContextEntry]? {
+        let active = entries.filter(\.isActive)
+        var next = 0
+        var aligned: [ContextEntry] = []
+        for message in projection {
+            if next < active.count, active[next].message == message {
+                aligned.append(active[next])
+                next += 1
+            } else if let later = active[min(next, active.count)...].firstIndex(where: { $0.message == message }) {
+                aligned.append(active[later])
+                next = later + 1
+            } else if next < active.count, Self.isSameShape(message, active[next].message) {
+                aligned.append(active[next])
+                next += 1
+            } else {
+                return nil
+            }
+        }
+        return aligned
+    }
+
+    /// Whether `message` can stand in for `original`: the same role, answering
+    /// the same tool call and making the same ones.
+    static func isSameShape(_ message: ChatMessage, _ original: ChatMessage) -> Bool {
+        message.role == original.role && message.tool_call_id == original.tool_call_id
+            && message.tool_calls == original.tool_calls
     }
 
     /// The rendered text, and where each section landed in it when it is the
@@ -254,9 +439,59 @@ public struct AgentContext: Sendable, Equatable, Codable {
         }
         return (parts.joined(separator: separator), segments)
     }
+
+    /// A 64-bit FNV-1a digest of what makes a message itself, in hex: stable
+    /// across launches, unlike `Hasher`.
+    static func digest(of message: ChatMessage) -> String {
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        let calls = (message.tool_calls ?? []).map { "\($0.id)\u{1F}\($0.function.name)\u{1F}\($0.function.arguments)" }
+        let attachments = message.attachments.map(Self.digestField)
+        let fields = [message.role, message.content ?? "", message.tool_call_id ?? "", message.name ?? ""] + calls
+            + attachments
+        for byte in fields.joined(separator: "\u{1E}").utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 0x0000_0100_0000_01b3
+        }
+        return String(hash, radix: 16)
+    }
+
+    /// What identifies an attachment in a digest: its media type and where its
+    /// bytes are, with bytes reduced to their own FNV-1a digest.
+    private static func digestField(_ attachment: ChatAttachment) -> String {
+        let source: String
+        switch attachment.source {
+        case .url(let url): source = "url:" + url.absoluteString
+        case .reference(let id): source = "ref:" + id
+        case .data(let data):
+            var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+            for byte in data {
+                hash ^= UInt64(byte)
+                hash = hash &* 0x0000_0100_0000_01b3
+            }
+            source = "data:" + String(hash, radix: 16)
+        }
+        return "\u{1D}" + [attachment.mimeType ?? "", attachment.name ?? "", source].joined(separator: "\u{1F}")
+    }
 }
 
-/// Where a section sits in a request: the content of message `message`,
+// MARK: - Codable
+
+extension AgentContext {
+    private enum CodingKeys: String, CodingKey {
+        case id, sections, separator, entries
+    }
+
+    /// Contexts encoded before they held a conversation decode with no id and no entries.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            id: try container.decodeIfPresent(String.self, forKey: .id),
+            sections: try container.decode([ContextSection].self, forKey: .sections),
+            separator: try container.decode(String.self, forKey: .separator),
+            entries: try container.decodeIfPresent([ContextEntry].self, forKey: .entries) ?? []
+        )
+    }
+}
 /// starting `start` UTF-8 bytes in and running for the section's text.
 public struct ContextSegment: Sendable, Equatable, Codable {
     public var message: Int

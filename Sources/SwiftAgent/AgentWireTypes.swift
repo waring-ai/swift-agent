@@ -194,20 +194,119 @@ public struct ToolCall: Codable, Sendable, Equatable {
     }
 }
 
-public struct ChatMessage: Codable, Sendable, Equatable {
+/// One message of a conversation, in OpenAI's chat shape. Its content is
+/// `parts`: text, and any images or files (see `ChatContentPart`). `content`
+/// reads and writes the text, so text-only code never deals with parts.
+public struct ChatMessage: Sendable, Equatable {
     public var role: String
-    public var content: String?
+    /// Nil when the message has no content at all, as an assistant message
+    /// with only tool calls may.
+    public var parts: [ChatContentPart]?
     public var tool_calls: [ToolCall]?
     public var tool_call_id: String?
     public var name: String?
 
     public init(role: String, content: String? = nil, tool_calls: [ToolCall]? = nil,
                 tool_call_id: String? = nil, name: String? = nil) {
+        self.init(role: role, parts: content.map { [.text($0)] }, tool_calls: tool_calls,
+                  tool_call_id: tool_call_id, name: name)
+    }
+
+    public init(role: String, parts: [ChatContentPart]?, tool_calls: [ToolCall]? = nil,
+                tool_call_id: String? = nil, name: String? = nil) {
         self.role = role
-        self.content = content
+        self.parts = parts
         self.tool_calls = tool_calls
         self.tool_call_id = tool_call_id
         self.name = name
+    }
+
+    /// The message's text: its text parts, joined with newlines. Setting it
+    /// replaces the text and keeps any attachments, after it.
+    public var content: String? {
+        get {
+            guard let parts else { return nil }
+            return parts.compactMap(\.text).joined(separator: "\n")
+        }
+        set {
+            let attachments = (parts ?? []).filter { $0.text == nil }
+            let text = newValue.map { [ChatContentPart.text($0)] } ?? []
+            parts = text.isEmpty && attachments.isEmpty ? nil : text + attachments
+        }
+    }
+
+    /// The message's images and files, in order.
+    public var attachments: [ChatAttachment] { (parts ?? []).compactMap(\.attachment) }
+
+    /// The message with every host reference replaced by what `resolve`
+    /// returns, for sending it somewhere that can't read references.
+    public func resolvingReferences(
+        _ resolve: (ChatAttachment) async throws -> ChatAttachment
+    ) async rethrows -> ChatMessage {
+        guard let parts, parts.contains(where: { $0.attachment.map(Self.isReference) ?? false }) else { return self }
+        var resolved: [ChatContentPart] = []
+        for part in parts {
+            switch part {
+            case .image(let attachment) where Self.isReference(attachment):
+                resolved.append(.image(try await resolve(attachment)))
+            case .file(let attachment) where Self.isReference(attachment):
+                resolved.append(.file(try await resolve(attachment)))
+            default:
+                resolved.append(part)
+            }
+        }
+        var message = self
+        message.parts = resolved
+        return message
+    }
+
+    private static func isReference(_ attachment: ChatAttachment) -> Bool {
+        if case .reference = attachment.source { return true }
+        return false
+    }
+}
+
+// MARK: - ChatMessage Codable
+
+/// `content` is a string when the message is a single text part, and an array
+/// of content parts otherwise, as OpenAI's wire has it.
+extension ChatMessage: Codable {
+    private enum CodingKeys: String, CodingKey {
+        case role, content, tool_calls, tool_call_id, name
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let parts: [ChatContentPart]?
+        if try !container.contains(.content) || container.decodeNil(forKey: .content) {
+            parts = nil
+        } else if let text = try? container.decode(String.self, forKey: .content) {
+            parts = [.text(text)]
+        } else {
+            parts = try container.decode([ChatContentPart].self, forKey: .content)
+        }
+        self.init(
+            role: try container.decode(String.self, forKey: .role),
+            parts: parts,
+            tool_calls: try container.decodeIfPresent([ToolCall].self, forKey: .tool_calls),
+            tool_call_id: try container.decodeIfPresent(String.self, forKey: .tool_call_id),
+            name: try container.decodeIfPresent(String.self, forKey: .name)
+        )
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(role, forKey: .role)
+        if let parts {
+            if parts.count == 1, let text = parts[0].text {
+                try container.encode(text, forKey: .content)
+            } else {
+                try container.encode(parts, forKey: .content)
+            }
+        }
+        try container.encodeIfPresent(tool_calls, forKey: .tool_calls)
+        try container.encodeIfPresent(tool_call_id, forKey: .tool_call_id)
+        try container.encodeIfPresent(name, forKey: .name)
     }
 }
 

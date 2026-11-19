@@ -1271,6 +1271,454 @@ final class SwiftAgentTests: XCTestCase {
         XCTAssertEqual(request.metadata?.agent, agent)
         XCTAssertNotNil(request.metadata?.turnID)
     }
+
+    // MARK: - Conversation Context
+
+    func testHistoryBridgeDerivesStableIDsAndDropsSystemMessages() throws {
+        let history = [
+            ChatMessage(role: "system", content: "Old prompt"),
+            ChatMessage(role: "user", content: "Hi"),
+            ChatMessage(role: "assistant", content: "Hello"),
+            ChatMessage(role: "user", content: "Hi")
+        ]
+        let first = AgentContext(id: "conv", history: history)
+        let second = AgentContext(id: "conv", history: history)
+
+        XCTAssertEqual(first.entries.map(\.id), second.entries.map(\.id))
+        XCTAssertEqual(Set(first.entries.map(\.id)).count, 3)
+        XCTAssertEqual(first.entries.map(\.kind), [.user, .assistant, .user])
+        XCTAssertEqual(first.history, Array(history.dropFirst()))
+        XCTAssertEqual(first.window(), Array(history.dropFirst()))
+
+        let decoded = try JSONDecoder().decode(AgentContext.self, from: JSONEncoder().encode(first))
+        XCTAssertEqual(decoded, first)
+
+        // Contexts encoded before they held a conversation still decode.
+        let older = #"{"sections":[{"id":"role","kind":"instructions","parameters":[],"text":"Plan.","placements":[]}],"separator":"\n\n"}"#
+        let legacy = try JSONDecoder().decode(AgentContext.self, from: Data(older.utf8))
+        XCTAssertNil(legacy.id)
+        XCTAssertTrue(legacy.entries.isEmpty)
+        XCTAssertEqual(legacy.render(), "Plan.")
+    }
+
+    func testApplyCompactionMarksFoldedEntriesAndPlacesTheSummaryWhereTheyWere() throws {
+        var context = AgentContext(id: "conv", entries: [])
+        let messages = (0..<5).map { ChatMessage(role: $0.isMultiple(of: 2) ? "user" : "assistant", content: "m\($0)") }
+        for message in messages {
+            context.append(message, turnID: "t1", round: 1)
+        }
+        let ids = context.entries.map(\.id)
+        let checkpoint = ChatMessage(role: "user", content: "\(LLMSummaryCompactor.checkpointHeader)\nm1 to m3")
+
+        context.applyCompaction([messages[0], checkpoint, messages[4]], turnID: "t2", round: 3)
+
+        XCTAssertEqual(context.history, [messages[0], checkpoint, messages[4]])
+        XCTAssertEqual(context.entries.count, 6)
+        let summary = context.entries[4]
+        XCTAssertEqual(summary.kind, .summary)
+        XCTAssertEqual(summary.turnID, "t2")
+        XCTAssertEqual(summary.round, 3)
+        XCTAssertEqual(context.entries.map(\.id), Array(ids[0...3]) + [summary.id, ids[4]])
+        XCTAssertEqual(context.entries[1...3].map(\.state), Array(repeating: .summarized(by: summary.id), count: 3))
+        XCTAssertTrue(context.entries[0].isActive)
+
+        // Compacting again folds the earlier summary into the next one, and the same history changes nothing.
+        let unchanged = context
+        context.applyCompaction(context.history)
+        XCTAssertEqual(context, unchanged)
+        let next = ChatMessage(role: "user", content: "\(LLMSummaryCompactor.checkpointHeader)\nm0 to m4")
+        context.applyCompaction([next])
+        XCTAssertEqual(context.entries.count, 7)
+        XCTAssertEqual(context.entries.filter(\.isActive).map(\.message), [next])
+        XCTAssertEqual(context.entries[4].state, .summarized(by: context.entries[6].id))
+
+        // A compactor that only drops messages leaves them summarized by nothing.
+        var dropped = AgentContext(history: messages)
+        dropped.applyCompaction(Array(messages.suffix(2)))
+        XCTAssertEqual(dropped.entries.prefix(3).map(\.state), Array(repeating: .summarized(by: nil), count: 3))
+        XCTAssertEqual(dropped.entries.count, 5)
+    }
+
+    func testAgentLoopRecordsTurnEntriesAndSendsTheConversationWindow() async throws {
+        let llm = AttributionLLMClient()
+        let earlier = [ChatMessage(role: "user", content: "Earlier"), ChatMessage(role: "assistant", content: "Noted")]
+        let provider = StaticAgentToolProvider(
+            context: AgentContext([ContextSection(id: "role", kind: .instructions, text: "You plan.")]),
+            tools: [EchoTool()]
+        )
+        let result = try await AgentLoop.runConversationalTurn(
+            context: AgentContext(id: "conv-1", history: earlier),
+            userPrompt: "Go",
+            model: "test-model",
+            connection: LLMSnapshot(baseURL: "https://example.com", apiKey: "test"),
+            llm: llm,
+            provider: provider
+        )
+
+        let entries = result.context.entries
+        XCTAssertEqual(result.context.id, "conv-1")
+        XCTAssertEqual(result.context.sections.map(\.id), ["role"])
+        XCTAssertEqual(entries.map(\.kind), [.user, .assistant, .user, .assistant, .toolResult, .assistant])
+        XCTAssertEqual(result.messages, result.context.history)
+        let added = Array(entries.dropFirst(2))
+        XCTAssertEqual(added.map(\.round), [1, 1, 1, 2])
+        XCTAssertEqual(Set(added.compactMap(\.turnID)).count, 1)
+        XCTAssertTrue(entries.prefix(2).allSatisfy { $0.turnID == nil })
+
+        let requests = await llm.requests
+        XCTAssertEqual(requests.count, 2)
+        for request in requests {
+            let metadata = try XCTUnwrap(request.metadata)
+            let conversation = try XCTUnwrap(metadata.conversation)
+            let window = try XCTUnwrap(metadata.window)
+            XCTAssertEqual(conversation.id, "conv-1")
+            XCTAssertEqual(metadata.turnID, added.first?.turnID)
+            XCTAssertEqual(window.slots.map(\.message), Array(1..<request.messages.count))
+            XCTAssertEqual(window.slots.map(\.entryID), conversation.entries.filter(\.isActive).map(\.id))
+            XCTAssertTrue(window.slots.allSatisfy { !$0.isMasked })
+        }
+        // The second round's conversation already holds the first round's call and result.
+        XCTAssertEqual(requests[1].metadata?.conversation?.entries.map(\.id), entries.dropLast().map(\.id))
+    }
+
+    func testAgentLoopMarksMaskedEntriesWhileKeepingTheirContent() async throws {
+        let output = String(repeating: "line\n", count: 40)
+        let history = [
+            ChatMessage(role: "user", content: "Read it"),
+            ChatMessage(role: "assistant", tool_calls: [ToolCall(id: "c0", function: FunctionCall(name: "read", arguments: "{}"))]),
+            ChatMessage(role: "tool", content: output, tool_call_id: "c0", name: "read"),
+            ChatMessage(role: "assistant", content: "Read.")
+        ]
+        let llm = ScriptedLLMClient([
+            ChatCompletionResponse(choices: [Choice(message: ChatMessage(role: "assistant", content: "Done."))])
+        ])
+        let result = try await AgentLoop.runConversationalTurn(
+            context: AgentContext(history: history),
+            userPrompt: "Next",
+            model: "test-model",
+            compaction: ObservationMaskingCompactor(window: 0),
+            connection: LLMSnapshot(baseURL: "https://example.com", apiKey: "test"),
+            llm: llm,
+            provider: StaticAgentToolProvider(systemPrompt: "System.", tools: [])
+        )
+
+        let requests = await llm.requests
+        let request = try XCTUnwrap(requests.first)
+        let window = try XCTUnwrap(request.metadata?.window)
+        XCTAssertEqual(window.slots.map(\.isMasked), [false, false, true, false, false])
+        XCTAssertNotEqual(request.messages[3].content, output)
+        XCTAssertEqual(result.context.entries[2].message.content, output)
+    }
+
+    func testAgentLoopDescribesHostUpdatesInTheManifest() async throws {
+        let llm = ScriptedLLMClient([
+            ChatCompletionResponse(choices: [Choice(message: ChatMessage(role: "assistant", content: "Seen."))])
+        ])
+        let update = ContextSection(id: "board.update", kind: .update, title: "Board changed", text: "Card 7 moved.")
+        var context = AgentContext(id: "conv", entries: [])
+        context.append(ChatMessage(role: "user", content: update.text), section: update)
+
+        _ = try await AgentLoop.runConversationalTurn(
+            context: context,
+            userPrompt: "What changed?",
+            model: "test-model",
+            connection: LLMSnapshot(baseURL: "https://example.com", apiKey: "test"),
+            llm: llm,
+            provider: StaticAgentToolProvider(systemPrompt: "System.", tools: [])
+        )
+
+        XCTAssertEqual(context.entries.first?.kind, .update)
+        let requests = await llm.requests
+        let request = try XCTUnwrap(requests.first)
+        let manifest = try XCTUnwrap(request.metadata?.context)
+        XCTAssertEqual(manifest.segments.map(\.section.id), ["system", "board.update"])
+        XCTAssertEqual(manifest.segments.last?.message, 1)
+        XCTAssertEqual(manifest.validated(against: request.messages), manifest)
+    }
+
+    func testCompactContextKeepsFoldedEntriesAndNamesTheSummaryRequest() async throws {
+        let history = [
+            ChatMessage(role: "user", content: "Goal"),
+            ChatMessage(role: "assistant", content: "First"),
+            ChatMessage(role: "user", content: "More"),
+            ChatMessage(role: "assistant", content: "Second")
+        ]
+        let llm = MockSummaryLLMClient(summaryText: "Summary")
+        let original = AgentContext(id: "conv", history: history)
+
+        let result = try await AgentLoop.compact(
+            context: original,
+            model: "agent-model",
+            compaction: AgentCompactionStrategy.llmSummary(),
+            connection: LLMSnapshot(baseURL: "https://example.com", apiKey: "test"),
+            llm: llm
+        )
+
+        XCTAssertTrue(result.didCompact)
+        XCTAssertEqual(result.context.entries.count, history.count + 1)
+        XCTAssertEqual(result.context.entries.filter { !$0.isActive }.map(\.id), Array(original.entries.dropFirst().map(\.id)))
+        let summary = try XCTUnwrap(result.context.entries.first { $0.kind == .summary })
+        let requests = await llm.requests
+        let request = try XCTUnwrap(requests.first)
+        XCTAssertEqual(summary.turnID, request.metadata?.turnID)
+        XCTAssertEqual(result.context.history.count, 2)
+    }
+
+    // MARK: - Content parts
+
+    func testTextMessagesEncodeContentAsAString() throws {
+        let data = try JSONEncoder().encode(ChatMessage(role: "user", content: "Hi"))
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(object["content"] as? String, "Hi")
+
+        let empty = try JSONEncoder().encode(ChatMessage(role: "assistant", tool_calls: []))
+        let emptyObject = try XCTUnwrap(JSONSerialization.jsonObject(with: empty) as? [String: Any])
+        XCTAssertNil(emptyObject["content"])
+        XCTAssertEqual(try JSONDecoder().decode(ChatMessage.self, from: empty).parts, nil)
+    }
+
+    func testContentPartsEncodeAsOpenAIPartsAndRoundTrip() throws {
+        let png = Data([0x89, 0x50, 0x4E, 0x47])
+        let message = ChatMessage(role: "user", parts: [
+            .text("Look"),
+            .image(.data(png, mimeType: "image/png")),
+            .image(.url(URL(string: "https://example.com/cat.jpg")!)),
+            .file(.data(Data("a,b".utf8), mimeType: "text/csv", name: "rows.csv")),
+            .file(.url(URL(string: "https://example.com/report.pdf")!, mimeType: "application/pdf", name: "report.pdf")),
+            .image(.reference("asset-1", mimeType: "image/jpeg", name: "photo.jpg"))
+        ])
+
+        let data = try JSONEncoder().encode(message)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let parts = try XCTUnwrap(object["content"] as? [[String: Any]])
+        XCTAssertEqual(parts.map { $0["type"] as? String }, ["text", "image_url", "image_url", "file", "file", "x_reference"])
+        XCTAssertEqual((parts[1]["image_url"] as? [String: Any])?["url"] as? String,
+                       "data:image/png;base64," + png.base64EncodedString())
+        XCTAssertEqual((parts[3]["file"] as? [String: Any])?["filename"] as? String, "rows.csv")
+
+        XCTAssertEqual(try JSONDecoder().decode(ChatMessage.self, from: data), message)
+    }
+
+    func testContentReadsAndReplacesTextWhileKeepingAttachments() {
+        let image = ChatAttachment.url(URL(string: "https://example.com/a.png")!)
+        var message = ChatMessage(role: "user", parts: [.text("One"), .image(image), .text("Two")])
+        XCTAssertEqual(message.content, "One\nTwo")
+        XCTAssertEqual(message.attachments, [image])
+
+        message.content = "Replaced"
+        XCTAssertEqual(message.parts, [.text("Replaced"), .image(image)])
+        message.content = nil
+        XCTAssertEqual(message.parts, [.image(image)])
+        XCTAssertEqual(ChatMessage(role: "user", content: "x").parts, [.text("x")])
+    }
+
+    func testResolvingReferencesReplacesOnlyReferences() async throws {
+        let message = ChatMessage(role: "user", parts: [
+            .text("See"),
+            .image(.reference("r1", mimeType: "image/png")),
+            .file(.url(URL(string: "https://example.com/f.txt")!))
+        ])
+        let resolved = await message.resolvingReferences { attachment in
+            ChatAttachment.data(Data([1, 2]), mimeType: attachment.mimeType ?? "")
+        }
+        XCTAssertEqual(resolved.parts?[1], .image(.data(Data([1, 2]), mimeType: "image/png")))
+        XCTAssertEqual(resolved.parts?[2], message.parts?[2])
+    }
+
+    func testDigestIsUnchangedForTextAndCoversAttachments() {
+        let text = ChatMessage(role: "user", content: "Hello")
+        // The value text-only messages had before attachments existed, so saved ids keep matching.
+        XCTAssertEqual(AgentContext(history: [text]).entries.first?.id, "m-d3f9493d232294a0-0")
+
+        let withImage = ChatMessage(role: "user", parts: [.text("Hello"), .image(.data(Data([1]), mimeType: "image/png"))])
+        let otherImage = ChatMessage(role: "user", parts: [.text("Hello"), .image(.data(Data([2]), mimeType: "image/png"))])
+        XCTAssertNotEqual(AgentContext.digest(of: withImage), AgentContext.digest(of: text))
+        XCTAssertNotEqual(AgentContext.digest(of: withImage), AgentContext.digest(of: otherImage))
+    }
+
+    func testMaskingDropsAttachmentsAndTheSummaryNamesThem() {
+        let output = String(repeating: "line\n", count: 40)
+        let messages = [
+            ChatMessage(role: "user", content: "Look"),
+            ChatMessage(role: "assistant", tool_calls: [ToolCall(id: "c0", function: FunctionCall(name: "shot", arguments: "{}"))]),
+            ChatMessage(role: "tool", parts: [.text(output), .image(.data(Data([1]), mimeType: "image/png"))],
+                        tool_call_id: "c0", name: "shot"),
+            ChatMessage(role: "assistant", tool_calls: [ToolCall(id: "c1", function: FunctionCall(name: "shot", arguments: "{}"))]),
+            ChatMessage(role: "tool", content: "ok", tool_call_id: "c1", name: "shot")
+        ]
+        let masked = ObservationMaskingCompactor(window: 1).compact(messages)
+        XCTAssertEqual(masked[2].attachments, [])
+        XCTAssertNotEqual(masked[2].content, output)
+
+        let transcript = LLMSummaryCompactor.renderTranscript(initialUserContext: "", slice: [
+            ChatMessage(role: "user", parts: [.text("Here"), .file(.data(Data([1]), mimeType: "text/csv", name: "rows.csv"))])
+        ])
+        XCTAssertTrue(transcript.contains("[file: rows.csv, text/csv]"))
+    }
+
+    // MARK: - Requests read back from the context
+
+    func testRequestMessagesCanBeReadBackFromTheContextAndWindow() async throws {
+        let output = String(repeating: "line\n", count: 40)
+        let history = [
+            ChatMessage(role: "user", content: "Read it"),
+            ChatMessage(role: "assistant", tool_calls: [ToolCall(id: "c0", function: FunctionCall(name: "echo", arguments: "{}"))]),
+            ChatMessage(role: "tool", content: output, tool_call_id: "c0", name: "echo"),
+            ChatMessage(role: "assistant", content: "Read.")
+        ]
+        let compactors: [any AgentContextCompactor] = [
+            AgentCompactionStrategy.none,
+            ObservationMaskingCompactor(window: 0),
+            DroppingCompactor(),
+            RewritingCompactor()
+        ]
+        for compactor in compactors {
+            let llm = AttributionLLMClient()
+            _ = try await AgentLoop.runConversationalTurn(
+                context: AgentContext(id: "conv", history: history),
+                userPrompt: "Next",
+                model: "test-model",
+                compaction: compactor,
+                connection: LLMSnapshot(baseURL: "https://example.com", apiKey: "test"),
+                llm: llm,
+                provider: StaticAgentToolProvider(systemPrompt: "System.", tools: [EchoTool()])
+            )
+            for request in await llm.requests where request.metadata?.purpose == .turn {
+                let metadata = try XCTUnwrap(request.metadata)
+                let conversation = try XCTUnwrap(metadata.conversation)
+                let window = try XCTUnwrap(metadata.window, "\(compactor)")
+                XCTAssertEqual(conversation.messages(in: window), request.messages, "\(compactor)")
+            }
+        }
+    }
+
+    func testWindowRecordsWhatWasSentInPlaceOfRewrittenEntries() async throws {
+        let llm = AttributionLLMClient()
+        _ = try await AgentLoop.runConversationalTurn(
+            context: AgentContext(history: [ChatMessage(role: "user", content: "Earlier")]),
+            userPrompt: "Next",
+            model: "test-model",
+            compaction: RewritingCompactor(),
+            connection: LLMSnapshot(baseURL: "https://example.com", apiKey: "test"),
+            llm: llm,
+            provider: StaticAgentToolProvider(systemPrompt: "System.", tools: [EchoTool()])
+        )
+        let requests = await llm.requests
+        let request = try XCTUnwrap(requests.first)
+        let window = try XCTUnwrap(request.metadata?.window)
+        XCTAssertEqual(window.slots.map(\.isMasked), [true, true])
+        XCTAssertEqual(window.slots.first?.projection?.content, "[rewritten] Earlier")
+        XCTAssertEqual(request.metadata?.conversation?.entries.first?.message.content, "Earlier")
+    }
+
+    func testProjectedRejectsWindowsThatDoNotFitTheContext() {
+        let context = AgentContext(history: [
+            ChatMessage(role: "user", content: "Go"),
+            ChatMessage(role: "assistant", tool_calls: [ToolCall(id: "c0", function: FunctionCall(name: "echo", arguments: "{}"))]),
+            ChatMessage(role: "tool", content: "out", tool_call_id: "c0")
+        ])
+        let ids = context.entries.map(\.id)
+        XCTAssertEqual(context.projected(nil)?.count, 3)
+        XCTAssertEqual(context.messages(in: ContextWindow(slots: [ContextWindow.Slot(message: 0, entryID: ids[0])])),
+                       [context.entries[0].message])
+        XCTAssertNil(context.projected(ContextWindow(slots: [ContextWindow.Slot(message: 0, entryID: "missing")])))
+        XCTAssertNil(context.projected(ContextWindow(slots: [
+            ContextWindow.Slot(message: 0, entryID: ids[0]), ContextWindow.Slot(message: 1, entryID: ids[0])
+        ])))
+        XCTAssertNil(context.projected(ContextWindow(slots: [
+            ContextWindow.Slot(message: 0, entryID: ids[2], projection: ChatMessage(role: "tool", content: "x", tool_call_id: "other"))
+        ])))
+        XCTAssertNil(context.projected(ContextWindow(slots: [
+            ContextWindow.Slot(message: 0, entryID: ids[0], projection: ChatMessage(role: "assistant", content: "Go"))
+        ])))
+    }
+
+    func testUserContentIsRecordedWithItsAttachments() async throws {
+        let llm = ScriptedLLMClient([
+            ChatCompletionResponse(choices: [Choice(message: ChatMessage(role: "assistant", content: "A cat."))])
+        ])
+        let image = ChatAttachment.data(Data([1, 2, 3]), mimeType: "image/png")
+        let result = try await AgentLoop.runConversationalTurn(
+            context: AgentContext(id: "conv", entries: []),
+            userContent: [.text("What is this?"), .image(image)],
+            model: "test-model",
+            connection: LLMSnapshot(baseURL: "https://example.com", apiKey: "test"),
+            llm: llm,
+            provider: StaticAgentToolProvider(systemPrompt: "System.", tools: [])
+        )
+        XCTAssertEqual(result.context.entries.first?.message.attachments, [image])
+        let requests = await llm.requests
+        let request = try XCTUnwrap(requests.first)
+        XCTAssertEqual(request.messages.last?.attachments, [image])
+    }
+
+    func testAStoppedTurnsUnansweredCallsAreAnsweredBeforeTheNextTurn() async throws {
+        var calls = ChatMessage(role: "assistant")
+        calls.tool_calls = [ToolCall(id: "c1", function: FunctionCall(name: "echo", arguments: "{}")),
+                            ToolCall(id: "c2", function: FunctionCall(name: "echo", arguments: "{}"))]
+        let history = [ChatMessage(role: "user", content: "Go"), calls,
+                       ChatMessage(role: "tool", content: "done", tool_call_id: "c1", name: "echo")]
+        let llm = ScriptedLLMClient([
+            ChatCompletionResponse(choices: [Choice(message: ChatMessage(role: "assistant", content: "Ok."))])
+        ])
+        let result = try await AgentLoop.runConversationalTurn(
+            context: AgentContext(history: history), userPrompt: "Next", model: "test-model",
+            connection: LLMSnapshot(baseURL: "https://example.com", apiKey: "test"), llm: llm,
+            provider: StaticAgentToolProvider(systemPrompt: "System.", tools: [])
+        )
+        let requests = await llm.requests
+        let sent = try XCTUnwrap(requests.first).messages
+        XCTAssertEqual(sent.map(\.role), ["system", "user", "assistant", "tool", "tool", "user"])
+        XCTAssertEqual(sent[4].tool_call_id, "c2")
+        XCTAssertEqual(sent[4].content, AgentContext.unansweredToolResult)
+        XCTAssertEqual(result.context.entries.count, 6)
+
+        // A call the conversation moved past without answering is left as it is.
+        var movedOn = AgentContext(history: [ChatMessage(role: "user", content: "Go"), calls, ChatMessage(role: "user", content: "Never mind")])
+        movedOn.answerPendingToolCalls()
+        XCTAssertEqual(movedOn.entries.count, 3)
+    }
+
+    func testPrepareRequestMatchesATurnsFirstRound() async throws {
+        let llm = AttributionLLMClient()
+        let context = AgentContext(id: "conv", history: [
+            ChatMessage(role: "user", content: "Earlier"), ChatMessage(role: "assistant", content: "Noted")
+        ])
+        let provider = StaticAgentToolProvider(
+            context: AgentContext([ContextSection(id: "role", kind: .instructions, stability: .fixed, text: "You plan.")]),
+            tools: [EchoTool()]
+        )
+        let connection = LLMSnapshot(baseURL: "https://example.com", apiKey: "test")
+        let prepared = await AgentLoop.prepareRequest(
+            context: context, userContent: [.text("Go")], model: "test-model", connection: connection, provider: provider
+        )
+        _ = try await AgentLoop.runConversationalTurn(
+            context: context, userPrompt: "Go", model: "test-model", connection: connection, llm: llm, provider: provider
+        )
+        let requests = await llm.requests
+        let first = try XCTUnwrap(requests.first)
+        XCTAssertEqual(prepared.messages, first.messages)
+        XCTAssertEqual(prepared.tools, first.tools)
+        XCTAssertEqual(prepared.metadata?.conversation?.sections, first.metadata?.conversation?.sections)
+        XCTAssertEqual(prepared.metadata?.window?.slots.count, first.metadata?.window?.slots.count)
+    }
+}
+
+/// Leaves the oldest message out of every request without folding it.
+private struct DroppingCompactor: AgentContextCompactor {
+    func compact(_ messages: [ChatMessage]) -> [ChatMessage] { Array(messages.dropFirst()) }
+}
+
+/// Prefixes every user message's text in requests, keeping the canonical ones as they are.
+private struct RewritingCompactor: AgentContextCompactor {
+    func compact(_ messages: [ChatMessage]) -> [ChatMessage] {
+        messages.map { message in
+            guard message.role == "user" else { return message }
+            var rewritten = message
+            rewritten.content = "[rewritten] " + (message.content ?? "")
+            return rewritten
+        }
+    }
 }
 
 private struct AgentToolWrapper: AgentTool {

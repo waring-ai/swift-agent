@@ -37,20 +37,28 @@ public enum AgentRequestPurpose: String, Sendable, Equatable, Codable {
 /// `AgentLoop.runConversationalTurn` call, including its compaction calls;
 /// `round` counts the turn's model rounds from 1. `context` describes the
 /// sections the request's messages were built from (see `AgentContext`).
+/// Turn requests also carry the whole `conversation` as of the request,
+/// summarized entries included, and `window`, which of its entries the
+/// request's messages are.
 public struct AgentRequestMetadata: Sendable, Equatable, Codable {
     public var agent: AgentIdentity?
     public var turnID: String?
     public var round: Int?
     public var purpose: AgentRequestPurpose
     public var context: ContextManifest?
+    public var conversation: AgentContext?
+    public var window: ContextWindow?
 
     public init(agent: AgentIdentity? = nil, turnID: String? = nil, round: Int? = nil,
-                purpose: AgentRequestPurpose = .turn, context: ContextManifest? = nil) {
+                purpose: AgentRequestPurpose = .turn, context: ContextManifest? = nil,
+                conversation: AgentContext? = nil, window: ContextWindow? = nil) {
         self.agent = agent
         self.turnID = turnID
         self.round = round
         self.purpose = purpose
         self.context = context
+        self.conversation = conversation
+        self.window = window
     }
 }
 
