@@ -628,6 +628,40 @@ final class SwiftAgentTests: XCTestCase {
             XCTAssertTrue(error.description.contains("stopped after 60 tool calls"))
         }
 
+        // 5b. Priced compaction does not disable blindIterationCeiling when the turn model is unpriced
+        do {
+            _ = try await AgentLoop.runConversationalTurn(
+                history: [],
+                userPrompt: "Loop forever",
+                model: "unpriced-model",
+                maxIterations: 3,
+                compaction: CallingCompactor(spend: Spend(totalTokens: 10, usd: 0.01, calls: 1, unpricedCalls: 0)),
+                connection: conn,
+                llm: InfiniteToolLLMClient(),
+                provider: provider,
+                observer: AgentLoopObserver(onSpend: { _ in nil })
+            )
+            XCTFail("Expected blindIterationCeiling budgetExceeded despite priced compaction")
+        } catch let error as AgentLoopError {
+            XCTAssertTrue(error.description.contains("stopped after 3 tool calls"))
+        }
+
+        // 5c. Priced model without a budget observer still stops at the iteration ceiling, and explicit maxIterations caps rounds
+        do {
+            _ = try await AgentLoop.runConversationalTurn(
+                history: [],
+                userPrompt: "Loop forever with cost",
+                model: "priced-model",
+                maxIterations: 4,
+                connection: conn,
+                llm: InfiniteToolLLMClient(usage: Usage(total_tokens: 10, cost: 0.001)),
+                provider: provider
+            )
+            XCTFail("Expected iteration limit budgetExceeded")
+        } catch let error as AgentLoopError {
+            XCTAssertTrue(error.description.contains("Stopped after 4 rounds"))
+        }
+
         // 6. CancellationError from tool propagates out of loop
         do {
             _ = try await AgentLoop.runConversationalTurn(
@@ -1201,6 +1235,15 @@ final class SwiftAgentTests: XCTestCase {
         XCTAssertEqual(unchanged.canonicalMessages.map(\.content), ["Goal"])
         let requestCount = await llm.requests.count
         XCTAssertEqual(requestCount, 1)
+
+        // Re-compacting when the conversation already ends with a checkpoint makes no new LLM call.
+        let alreadyCompacted = try await LLMSummaryCompactor().compactNow(
+            messages: folded.canonicalMessages,
+            model: "agent-model", connection: connection, llm: llm
+        )
+        XCTAssertEqual(alreadyCompacted.canonicalMessages, folded.canonicalMessages)
+        let afterRepeatedCompact = await llm.requests.count
+        XCTAssertEqual(afterRepeatedCompact, 1)
     }
 
     func testCompactionCanFoldTheInitialUserMessage() async throws {
@@ -1227,6 +1270,14 @@ final class SwiftAgentTests: XCTestCase {
         XCTAssertTrue(prompt.contains("Original goal"))
         XCTAssertTrue(prompt.contains("<PREVIOUS_SUMMARY>"))
         XCTAssertFalse(prompt.contains("Pending prompt"))
+
+        // Re-compacting when only a checkpoint and a trailing user prompt remain skips the LLM call.
+        let repeated = try await LLMSummaryCompactor(preservesInitialUserMessage: false).compactNow(
+            messages: result.canonicalMessages, model: "agent-model", connection: connection, llm: llm
+        )
+        XCTAssertEqual(repeated.canonicalMessages, result.canonicalMessages)
+        let requestCount = await llm.requests.count
+        XCTAssertEqual(requestCount, 1)
     }
 
     func testLLMSummaryConfigDecodesOlderEncodingsAsPreservingTheInitialUserMessage() throws {

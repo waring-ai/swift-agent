@@ -420,6 +420,13 @@ public struct LLMSummaryCompactor: AgentContextCompactor, Codable, Sendable, Equ
               !Self.isCheckpoint(messages[end - 1]) {
             end -= 1
         }
+        guard end > (lastCheckpointIndex ?? -1) + 1 else {
+            return AgentCompactionResult(
+                canonicalMessages: messages,
+                requestMessages: messages,
+                spend: .zero
+            )
+        }
         return try await fold(
             messages,
             lastCheckpointIndex: lastCheckpointIndex,
@@ -464,6 +471,13 @@ public struct LLMSummaryCompactor: AgentContextCompactor, Codable, Sendable, Equ
         }
 
         let sliceToSummarize = Array(messages[sliceStart..<sliceEndExclusive])
+        guard sliceToSummarize.contains(where: { !Self.isCheckpoint($0) }) else {
+            return AgentCompactionResult(
+                canonicalMessages: messages,
+                requestMessages: messages,
+                spend: .zero
+            )
+        }
         // When the first user message is folded it is already among the events, so it isn't repeated as the goal.
         let initialUserContext = config.preservesInitialUserMessage
             ? firstUserIndex.map { messages[$0].content ?? "" } ?? ""

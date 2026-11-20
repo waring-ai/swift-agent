@@ -111,6 +111,7 @@ public enum AgentLoop {
         userPrompt: String,
         model: String,
         temperature: Double = 0.2,
+        maxIterations: Int? = nil,
         compaction: any AgentContextCompactor = AgentCompactionStrategy.none,
         connection: LLMSnapshot,
         llm: any AgentLLMClient,
@@ -123,6 +124,7 @@ public enum AgentLoop {
             userContent: [.text(userPrompt)],
             model: model,
             temperature: temperature,
+            maxIterations: maxIterations,
             compaction: compaction,
             connection: connection,
             llm: llm,
@@ -140,6 +142,7 @@ public enum AgentLoop {
         userContent: [ChatContentPart],
         model: String,
         temperature: Double = 0.2,
+        maxIterations: Int? = nil,
         compaction: any AgentContextCompactor = AgentCompactionStrategy.none,
         connection: LLMSnapshot,
         llm: any AgentLLMClient,
@@ -156,6 +159,7 @@ public enum AgentLoop {
         conversation.append(ChatMessage(role: "user", parts: userContent), turnID: turnID, round: 1)
 
         var spend = Spend.zero
+        var turnSpend = Spend.zero
         var traces: [ToolCallTrace] = []
         var iterations = 0
         /// Tools whose provider reported them gone; left out of later rounds' definitions.
@@ -166,9 +170,16 @@ public enum AgentLoop {
             if let reason = await observer.checkBudget?() {
                 throw AgentLoopError.budgetExceeded(reason)
             }
-            if spend.flyingBlind && iterations >= Self.blindIterationCeiling {
+            let hasBudgetObserver = observer.checkBudget != nil || observer.onSpend != nil
+            if turnSpend.flyingBlind && iterations >= (maxIterations ?? Self.blindIterationCeiling) {
                 throw AgentLoopError.budgetExceeded(
                     "\(model) reported no cost and has no price set — stopped after \(iterations) tool calls."
+                )
+            }
+            let ceiling = maxIterations ?? (hasBudgetObserver ? nil : Self.blindIterationCeiling)
+            if let ceiling, iterations >= ceiling {
+                throw AgentLoopError.budgetExceeded(
+                    "Stopped after \(iterations) rounds (iteration limit reached)."
                 )
             }
             iterations += 1
@@ -211,6 +222,7 @@ public enum AgentLoop {
             let response = try await llm.complete(request, connection: connection)
             let delta = Pricing.spend(model: model, usage: response.usage, prices: connection.prices)
             spend += delta
+            turnSpend += delta
             if let reason = await observer.onSpend?(delta) {
                 throw AgentLoopError.budgetExceeded(reason)
             }
@@ -307,6 +319,7 @@ public enum AgentLoop {
         userPrompt: String,
         model: String,
         temperature: Double = 0.2,
+        maxIterations: Int? = nil,
         compaction: any AgentContextCompactor = AgentCompactionStrategy.none,
         connection: LLMSnapshot,
         llm: any AgentLLMClient,
@@ -319,6 +332,7 @@ public enum AgentLoop {
             userPrompt: userPrompt,
             model: model,
             temperature: temperature,
+            maxIterations: maxIterations,
             compaction: compaction,
             connection: connection,
             llm: llm,
