@@ -531,7 +531,30 @@ public nonisolated enum Pricing {
     }
 }
 
-/// One tool call captured during an agent's run.
+/// A tool call an agent turn is about to run, reported to `AgentLoopObserver.onToolCallStarted`.
+///
+/// `id` is also the `id` of the `ToolCallTrace` the call completes with, so a host can match the two when a round
+/// runs calls concurrently and they complete in any order. The model's own `callID` can't be relied on for that:
+/// some endpoints repeat it or leave it empty.
+public struct ToolCallStart: Sendable, Equatable, Identifiable {
+    public var id: UUID
+    /// The id the model gave the call (`ToolCall.id`).
+    public var callID: String
+    /// The tool's name as the model called it, which may be qualified (`server__tool`).
+    public var name: String
+    /// The call's arguments; a string holding what was sent when it wasn't a JSON object.
+    public var arguments: JSONValue
+
+    public init(id: UUID = UUID(), callID: String, name: String, arguments: JSONValue) {
+        self.id = id
+        self.callID = callID
+        self.name = name
+        self.arguments = arguments
+    }
+}
+
+/// One tool call captured during an agent's run. A call reported to
+/// `AgentLoopObserver.onToolCallStarted` keeps that start's `id`.
 public struct ToolCallTrace: Codable, Sendable, Equatable, Identifiable {
     public var id: UUID = UUID()
     public var name: String

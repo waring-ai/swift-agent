@@ -24,22 +24,32 @@ public enum AgentLoopError: Error, Sendable, CustomStringConvertible {
 
 /// Callbacks emitted during an agent turn so UI or execution hosts can stream
 /// live tool activity and enforce spend caps.
+///
+/// A round's tool calls start in the order the model made them. When the turn
+/// runs calls concurrently (`maxConcurrentToolCalls` above 1), several can be
+/// running at once and they complete in the order they finish. Match each
+/// `ToolCallTrace` to its start by `ToolCallStart.id`; `onToolCallStart`
+/// carries no id and suits only turns that run one call at a time.
 public struct AgentLoopObserver: Sendable {
     public var checkBudget: (@Sendable () async -> String?)?
     public var onSpend: (@Sendable (Spend) async -> String?)?
     public var onToolCallStart: (@Sendable (String, JSONValue) async -> Void)?
     public var onToolCallComplete: (@Sendable (ToolCallTrace) async -> Void)?
+    /// Called as each tool call starts, after `onToolCallStart`, with the id its trace will carry.
+    public var onToolCallStarted: (@Sendable (ToolCallStart) async -> Void)?
 
     public init(
         checkBudget: (@Sendable () async -> String?)? = nil,
         onSpend: (@Sendable (Spend) async -> String?)? = nil,
         onToolCallStart: (@Sendable (String, JSONValue) async -> Void)? = nil,
-        onToolCallComplete: (@Sendable (ToolCallTrace) async -> Void)? = nil
+        onToolCallComplete: (@Sendable (ToolCallTrace) async -> Void)? = nil,
+        onToolCallStarted: (@Sendable (ToolCallStart) async -> Void)? = nil
     ) {
         self.checkBudget = checkBudget
         self.onSpend = onSpend
         self.onToolCallStart = onToolCallStart
         self.onToolCallComplete = onToolCallComplete
+        self.onToolCallStarted = onToolCallStarted
     }
 }
 
@@ -106,12 +116,19 @@ public enum AgentLoop {
     /// round by the provider's. The turn's prompt, the model's messages and
     /// the tool results are added to it as entries naming the turn and round,
     /// and the result's `context` is the conversation to continue from.
+    ///
+    /// `maxConcurrentToolCalls` above 1 lets a round's consecutive calls to
+    /// read-only tools (`AgentToolDefinition.isReadOnly`) run with up to that
+    /// many in flight; any other call runs alone, after the calls before it.
+    /// Results reach the conversation in the order the model made the calls
+    /// either way. At 1, the default, calls run one at a time.
     public static func runConversationalTurn(
         context: AgentContext,
         userPrompt: String,
         model: String,
         temperature: Double = 0.2,
         maxIterations: Int? = nil,
+        maxConcurrentToolCalls: Int = 1,
         compaction: any AgentContextCompactor = AgentCompactionStrategy.none,
         connection: LLMSnapshot,
         llm: any AgentLLMClient,
@@ -125,6 +142,7 @@ public enum AgentLoop {
             model: model,
             temperature: temperature,
             maxIterations: maxIterations,
+            maxConcurrentToolCalls: maxConcurrentToolCalls,
             compaction: compaction,
             connection: connection,
             llm: llm,
@@ -143,6 +161,7 @@ public enum AgentLoop {
         model: String,
         temperature: Double = 0.2,
         maxIterations: Int? = nil,
+        maxConcurrentToolCalls: Int = 1,
         compaction: any AgentContextCompactor = AgentCompactionStrategy.none,
         connection: LLMSnapshot,
         llm: any AgentLLMClient,
@@ -238,58 +257,22 @@ public enum AgentLoop {
                     turnID: turnID,
                     round: iterations
                 )
-                let allowedNames = Set(toolDefs.map(\.name))
-
-                for call in calls {
-                    if Task.isCancelled { throw AgentLoopError.cancelled }
-                    // Some providers send "" for a call with no arguments; anything
-                    // else that fails to parse is reported back rather than run.
-                    let rawArgs = call.function.arguments
-                    let parsedArgs = rawArgs.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        ? .object([:]) : JSONValue.parse(rawArgs)
-                    let args = parsedArgs ?? .string(rawArgs)
-                    await observer.onToolCallStart?(call.function.name, args)
-                    let callStart = clock.now
-
-                    let result: String
-                    if parsedArgs == nil {
-                        result = "ERROR: Arguments for '\(call.function.name)' were not valid JSON, so the tool was not run. "
-                            + "Retry with a JSON object matching its parameters. Received: \(summarize(rawArgs, limit: 200))"
-                    } else if call.function.name == AgentSkill.loadToolName, !skills.isEmpty {
-                        do {
-                            result = try await skillTool.call(name: call.function.name, arguments: args)
-                        } catch {
-                            if error is CancellationError { throw error }
-                            result = "ERROR: \(error)"
-                        }
-                    } else if withdrawn.contains(call.function.name) {
-                        result = "ERROR: \(AgentToolUnavailableError(name: call.function.name)) "
-                            + "It has been removed from your tools."
-                    } else if allowedNames.contains(call.function.name) {
-                        do {
-                            result = try await provider.execute(name: call.function.name, arguments: args)
-                        } catch let error as AgentToolUnavailableError {
-                            withdrawn.insert(call.function.name)
-                            result = "ERROR: \(error) It has been removed from your tools."
-                        } catch {
-                            if error is CancellationError { throw error }
-                            result = "ERROR: \(error)"
-                        }
-                    } else {
-                        result = "ERROR: Tool '\(call.function.name)' is not available in the current view."
-                    }
-
-                    let trace = ToolCallTrace(
-                        name: shortToolName(call.function.name),
-                        argsSummary: summarize(args.displayText, limit: 80),
-                        resultSummary: summarize(result, limit: 100),
-                        ms: formatDuration(callStart.duration(to: clock.now))
-                    )
-                    traces.append(trace)
-                    await observer.onToolCallComplete?(trace)
-
+                let outcomes = try await runToolCalls(
+                    calls,
+                    in: ToolRound(
+                        provider: provider,
+                        tools: toolDefs,
+                        skills: skills,
+                        skillTool: skillTool,
+                        observer: observer
+                    ),
+                    withdrawn: &withdrawn,
+                    maxConcurrent: maxConcurrentToolCalls
+                )
+                for (call, outcome) in zip(calls, outcomes) {
+                    traces.append(outcome.trace)
                     conversation.append(
-                        ChatMessage(role: "tool", content: result, tool_call_id: call.id, name: call.function.name),
+                        ChatMessage(role: "tool", content: outcome.result, tool_call_id: call.id, name: call.function.name),
                         turnID: turnID,
                         round: iterations
                     )
@@ -320,6 +303,7 @@ public enum AgentLoop {
         model: String,
         temperature: Double = 0.2,
         maxIterations: Int? = nil,
+        maxConcurrentToolCalls: Int = 1,
         compaction: any AgentContextCompactor = AgentCompactionStrategy.none,
         connection: LLMSnapshot,
         llm: any AgentLLMClient,
@@ -333,6 +317,7 @@ public enum AgentLoop {
             model: model,
             temperature: temperature,
             maxIterations: maxIterations,
+            maxConcurrentToolCalls: maxConcurrentToolCalls,
             compaction: compaction,
             connection: connection,
             llm: llm,

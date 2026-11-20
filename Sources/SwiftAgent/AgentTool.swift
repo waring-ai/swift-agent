@@ -14,11 +14,26 @@ public struct AgentToolDefinition: Codable, Sendable, Equatable, Identifiable {
     public var name: String
     public var description: String
     public var parameters: JSONValue
+    /// Whether calling the tool leaves everything as it was, so calls to it can run at the same time as other
+    /// read-only calls. A turn run with `maxConcurrentToolCalls` above 1 runs a round's consecutive read-only calls
+    /// together; any other call runs on its own, after the calls before it and before the calls after it. It isn't
+    /// sent to the model.
+    public var isReadOnly: Bool
 
-    public init(name: String, description: String, parameters: JSONValue) {
+    public init(name: String, description: String, parameters: JSONValue, isReadOnly: Bool = false) {
         self.name = name
         self.description = description
         self.parameters = parameters
+        self.isReadOnly = isReadOnly
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        name = try container.decode(String.self, forKey: .name)
+        description = try container.decode(String.self, forKey: .description)
+        parameters = try container.decode(JSONValue.self, forKey: .parameters)
+        // Definitions encoded before the flag existed decode as tools that may change things.
+        isReadOnly = try container.decodeIfPresent(Bool.self, forKey: .isReadOnly) ?? false
     }
 
     public var chatTool: ChatTool {
