@@ -120,17 +120,37 @@ public struct ObservationMaskingConfig: Codable, Sendable, Equatable {
     /// Tool names whose observations are never masked (e.g. progressive-disclosure
     /// `load_skill` outputs that provide ongoing instructions).
     public var exemptToolNames: Set<String>
+    /// How many tool-calling turns the masking boundary moves at a time. With 1 the boundary moves every turn, so
+    /// each request rewrites one earlier observation; a larger step keeps between `window` and
+    /// `window + step - 1` turns in full and rewrites earlier messages only once every `step` turns, which keeps
+    /// the conversation a stable prefix for providers that resume requests or cache prompts.
+    public var step: Int
 
     public static let defaultWindow = 10
 
     public init(
         window: Int = Self.defaultWindow,
         minCharactersToMask: Int = 0,
-        exemptToolNames: Set<String> = [AgentSkill.loadToolName]
+        exemptToolNames: Set<String> = [AgentSkill.loadToolName],
+        step: Int = 1
     ) {
         self.window = max(0, window)
         self.minCharactersToMask = max(0, minCharactersToMask)
         self.exemptToolNames = exemptToolNames
+        self.step = max(1, step)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case window, minCharactersToMask, exemptToolNames, step
+    }
+
+    /// A configuration saved before `step` existed decodes as moving every turn.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        window = max(0, try container.decode(Int.self, forKey: .window))
+        minCharactersToMask = max(0, try container.decode(Int.self, forKey: .minCharactersToMask))
+        exemptToolNames = try container.decode(Set<String>.self, forKey: .exemptToolNames)
+        step = max(1, try container.decodeIfPresent(Int.self, forKey: .step) ?? 1)
     }
 }
 
@@ -145,12 +165,14 @@ public struct ObservationMaskingCompactor: AgentContextCompactor, Codable, Senda
     public init(
         window: Int = ObservationMaskingConfig.defaultWindow,
         minCharactersToMask: Int = 0,
-        exemptToolNames: Set<String> = [AgentSkill.loadToolName]
+        exemptToolNames: Set<String> = [AgentSkill.loadToolName],
+        step: Int = 1
     ) {
         self.config = ObservationMaskingConfig(
             window: window,
             minCharactersToMask: minCharactersToMask,
-            exemptToolNames: exemptToolNames
+            exemptToolNames: exemptToolNames,
+            step: step
         )
     }
 
@@ -182,7 +204,9 @@ public struct ObservationMaskingCompactor: AgentContextCompactor, Codable, Senda
             }
         }
 
-        let cutoffTurn = totalToolTurns - max(0, config.window)
+        // The boundary moves in whole steps, so the turns it has passed stay masked the same way until it moves again.
+        let overflow = totalToolTurns - max(0, config.window)
+        let cutoffTurn = overflow > 0 ? overflow / max(1, config.step) * max(1, config.step) : 0
         guard cutoffTurn > 0 else { return messages }
 
         var compacted: [ChatMessage] = []
@@ -613,6 +637,7 @@ public struct HybridCompactionConfig: Codable, Sendable, Equatable {
 
     public init(
         maskWindow: Int = ObservationMaskingConfig.defaultWindow,
+        maskStep: Int = 1,
         minCharactersToMask: Int = 0,
         exemptToolNames: Set<String> = [AgentSkill.loadToolName],
         accumulateTurns: Int = LLMSummaryConfig.defaultHybridAccumulateTurns,
@@ -624,7 +649,8 @@ public struct HybridCompactionConfig: Codable, Sendable, Equatable {
         self.masking = ObservationMaskingConfig(
             window: maskWindow,
             minCharactersToMask: minCharactersToMask,
-            exemptToolNames: exemptToolNames
+            exemptToolNames: exemptToolNames,
+            step: maskStep
         )
         self.summary = LLMSummaryConfig(
             accumulateTurns: accumulateTurns,
@@ -711,13 +737,15 @@ public enum AgentCompactionStrategy: AgentContextCompactor, Codable, Sendable, E
     public static func observationMasking(
         window: Int = ObservationMaskingConfig.defaultWindow,
         minCharactersToMask: Int = 0,
-        exemptToolNames: Set<String> = [AgentSkill.loadToolName]
+        exemptToolNames: Set<String> = [AgentSkill.loadToolName],
+        step: Int = 1
     ) -> AgentCompactionStrategy {
         .observationMasking(
             ObservationMaskingConfig(
                 window: window,
                 minCharactersToMask: minCharactersToMask,
-                exemptToolNames: exemptToolNames
+                exemptToolNames: exemptToolNames,
+                step: step
             )
         )
     }
@@ -745,6 +773,7 @@ public enum AgentCompactionStrategy: AgentContextCompactor, Codable, Sendable, E
     /// (`W = 10, N = 43, M = 10`) or custom parameters.
     public static func hybrid(
         maskWindow: Int = ObservationMaskingConfig.defaultWindow,
+        maskStep: Int = 1,
         minCharactersToMask: Int = 0,
         exemptToolNames: Set<String> = [AgentSkill.loadToolName],
         accumulateTurns: Int = LLMSummaryConfig.defaultHybridAccumulateTurns,
@@ -756,6 +785,7 @@ public enum AgentCompactionStrategy: AgentContextCompactor, Codable, Sendable, E
         .hybrid(
             HybridCompactionConfig(
                 maskWindow: maskWindow,
+                maskStep: maskStep,
                 minCharactersToMask: minCharactersToMask,
                 exemptToolNames: exemptToolNames,
                 accumulateTurns: accumulateTurns,

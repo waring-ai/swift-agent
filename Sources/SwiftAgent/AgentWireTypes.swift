@@ -369,16 +369,32 @@ public struct ChatCompletionRequest: Codable, Sendable {
 }
 
 public struct Usage: Codable, Sendable, Equatable {
+    /// How the prompt's tokens break down, in the shape OpenAI-compatible endpoints report it.
+    public struct PromptTokensDetails: Codable, Sendable, Equatable {
+        /// Prompt tokens the provider served from its prompt cache. They are part of `prompt_tokens`.
+        public var cached_tokens: Int?
+
+        public init(cached_tokens: Int? = nil) {
+            self.cached_tokens = cached_tokens
+        }
+    }
+
     public var prompt_tokens: Int?
     public var completion_tokens: Int?
     public var total_tokens: Int?
     public var cost: Double?
+    public var prompt_tokens_details: PromptTokensDetails?
 
-    public init(prompt_tokens: Int? = nil, completion_tokens: Int? = nil, total_tokens: Int? = nil, cost: Double? = nil) {
+    /// Prompt tokens the provider served from its prompt cache, when it says.
+    public var cachedPromptTokens: Int? { prompt_tokens_details?.cached_tokens }
+
+    public init(prompt_tokens: Int? = nil, completion_tokens: Int? = nil, total_tokens: Int? = nil, cost: Double? = nil,
+                cachedPromptTokens: Int? = nil) {
         self.prompt_tokens = prompt_tokens
         self.completion_tokens = completion_tokens
         self.total_tokens = total_tokens
         self.cost = cost
+        self.prompt_tokens_details = cachedPromptTokens.map { PromptTokensDetails(cached_tokens: $0) }
     }
 }
 
@@ -447,6 +463,8 @@ public struct Spend: Codable, Sendable, Equatable {
     public var usd: Double = 0
     public var calls: Int = 0
     public var unpricedCalls: Int = 0
+    /// The part of `promptTokens` the provider served from its prompt cache.
+    public var cachedPromptTokens: Int = 0
 
     public static let zero = Spend()
 
@@ -460,7 +478,8 @@ public struct Spend: Codable, Sendable, Equatable {
               totalTokens: lhs.totalTokens + rhs.totalTokens,
               usd: lhs.usd + rhs.usd,
               calls: lhs.calls + rhs.calls,
-              unpricedCalls: lhs.unpricedCalls + rhs.unpricedCalls)
+              unpricedCalls: lhs.unpricedCalls + rhs.unpricedCalls,
+              cachedPromptTokens: lhs.cachedPromptTokens + rhs.cachedPromptTokens)
     }
 
     public static func += (lhs: inout Spend, rhs: Spend) { lhs = lhs + rhs }
@@ -481,13 +500,30 @@ public struct Spend: Codable, Sendable, Equatable {
     }
 
     public init(promptTokens: Int = 0, completionTokens: Int = 0, totalTokens: Int = 0,
-                usd: Double = 0, calls: Int = 0, unpricedCalls: Int = 0) {
+                usd: Double = 0, calls: Int = 0, unpricedCalls: Int = 0, cachedPromptTokens: Int = 0) {
         self.promptTokens = promptTokens
         self.completionTokens = completionTokens
         self.totalTokens = totalTokens
         self.usd = usd
         self.calls = calls
         self.unpricedCalls = unpricedCalls
+        self.cachedPromptTokens = cachedPromptTokens
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case promptTokens, completionTokens, totalTokens, usd, calls, unpricedCalls, cachedPromptTokens
+    }
+
+    /// Spend saved before `cachedPromptTokens` existed decodes with none cached.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        promptTokens = try container.decode(Int.self, forKey: .promptTokens)
+        completionTokens = try container.decode(Int.self, forKey: .completionTokens)
+        totalTokens = try container.decode(Int.self, forKey: .totalTokens)
+        usd = try container.decode(Double.self, forKey: .usd)
+        calls = try container.decode(Int.self, forKey: .calls)
+        unpricedCalls = try container.decode(Int.self, forKey: .unpricedCalls)
+        cachedPromptTokens = try container.decodeIfPresent(Int.self, forKey: .cachedPromptTokens) ?? 0
     }
 }
 
@@ -498,7 +534,8 @@ public nonisolated enum Pricing {
         let total = usage?.total_tokens ?? (prompt + completion)
 
         var result = Spend(promptTokens: prompt, completionTokens: completion,
-                           totalTokens: total, usd: 0, calls: 1, unpricedCalls: 1)
+                           totalTokens: total, usd: 0, calls: 1, unpricedCalls: 1,
+                           cachedPromptTokens: usage?.cachedPromptTokens ?? 0)
 
         if let reported = usage?.cost {
             result.usd = reported

@@ -738,6 +738,62 @@ final class SwiftAgentTests: XCTestCase {
         XCTAssertEqual(compacted[8].content, "Line 1 of file 3\nLine 2 of file 3\nLine 3 of file 3")
     }
 
+    func testObservationMaskingWithAStepMovesItsBoundaryOnlyEveryStepTurns() {
+        func conversation(turns: Int) -> [ChatMessage] {
+            var messages = [ChatMessage(role: "user", content: "Inspect the repo")]
+            for i in 0..<turns {
+                messages.append(ChatMessage(
+                    role: "assistant",
+                    tool_calls: [ToolCall(id: "call-\(i)", type: "function", function: FunctionCall(name: "read_file", arguments: "{}"))]
+                ))
+                let output = String(repeating: "A long line of file \(i) that is worth masking.\n", count: 4)
+                messages.append(ChatMessage(role: "tool", content: output, tool_call_id: "call-\(i)", name: "read_file"))
+            }
+            return messages
+        }
+        func maskedTurns(_ messages: [ChatMessage]) -> Int {
+            messages.filter { $0.role == "tool" && $0.content?.hasPrefix("Previous") == true }.count
+        }
+        let compactor = ObservationMaskingCompactor(window: 2, step: 3)
+
+        // Two to four turns past the window stay whole; the boundary jumps three turns at a time.
+        XCTAssertEqual(maskedTurns(compactor.compact(conversation(turns: 4))), 0)
+        XCTAssertEqual(maskedTurns(compactor.compact(conversation(turns: 5))), 3)
+        XCTAssertEqual(maskedTurns(compactor.compact(conversation(turns: 7))), 3)
+        XCTAssertEqual(maskedTurns(compactor.compact(conversation(turns: 8))), 6)
+
+        // Between jumps a longer conversation starts with exactly the messages the shorter one was sent.
+        let earlier = compactor.compact(conversation(turns: 6))
+        let later = compactor.compact(conversation(turns: 7))
+        XCTAssertEqual(Array(later.prefix(earlier.count)), earlier)
+    }
+
+    func testObservationMaskingConfigSavedBeforeStepsDecodesAsMovingEveryTurn() throws {
+        let saved = #"{"window":4,"minCharactersToMask":10,"exemptToolNames":["load_skill"]}"#
+        let config = try JSONDecoder().decode(ObservationMaskingConfig.self, from: Data(saved.utf8))
+        XCTAssertEqual(config, ObservationMaskingConfig(window: 4, minCharactersToMask: 10, step: 1))
+        let roundTripped = try JSONDecoder().decode(
+            ObservationMaskingConfig.self,
+            from: JSONEncoder().encode(ObservationMaskingConfig(window: 8, step: 8))
+        )
+        XCTAssertEqual(roundTripped.step, 8)
+    }
+
+    func testUsageReadsCachedPromptTokensAndSpendCarriesThem() throws {
+        let wire = #"{"prompt_tokens":1000,"completion_tokens":20,"total_tokens":1020,"prompt_tokens_details":{"cached_tokens":800}}"#
+        let usage = try JSONDecoder().decode(Usage.self, from: Data(wire.utf8))
+        XCTAssertEqual(usage.cachedPromptTokens, 800)
+
+        let spend = Pricing.spend(model: "m", usage: usage, prices: [:])
+        XCTAssertEqual(spend.cachedPromptTokens, 800)
+        XCTAssertEqual((spend + spend).cachedPromptTokens, 1_600)
+
+        // Spend saved before cached tokens were counted still loads.
+        let saved = #"{"promptTokens":5,"completionTokens":1,"totalTokens":6,"usd":0.5,"calls":1,"unpricedCalls":0}"#
+        let old = try JSONDecoder().decode(Spend.self, from: Data(saved.utf8))
+        XCTAssertEqual(old, Spend(promptTokens: 5, completionTokens: 1, totalTokens: 6, usd: 0.5, calls: 1, unpricedCalls: 0))
+    }
+
     func testObservationMaskingGroupsParallelToolCallsInSameTurnAndExemptsSkills() {
         let messages: [ChatMessage] = [
             ChatMessage(role: "user", content: "Run checks"),
