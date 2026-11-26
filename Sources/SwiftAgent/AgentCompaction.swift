@@ -29,6 +29,27 @@ public struct AgentCompactionResult: Sendable {
     }
 }
 
+/// Live context from the active turn passed into `AgentContextCompactor.prepareTurn`,
+/// enabling token-threshold triggers and prompt-cache-friendly in-conversation summaries.
+public struct AgentCompactionContext: Sendable, Equatable {
+    /// Prompt token count reported by the previous round of this turn, if known.
+    public var lastPromptTokens: Int?
+    /// Rendered system prompt of the active turn, reused by in-conversation summaries to hit warm prefix caches.
+    public var systemPrompt: String?
+    /// Tool definitions of the active turn, reused by in-conversation summaries so prefix cache keys match.
+    public var tools: [ChatTool]?
+
+    public init(
+        lastPromptTokens: Int? = nil,
+        systemPrompt: String? = nil,
+        tools: [ChatTool]? = nil
+    ) {
+        self.lastPromptTokens = lastPromptTokens
+        self.systemPrompt = systemPrompt
+        self.tools = tools
+    }
+}
+
 /// A strategy that compacts or transforms an agent's conversation history
 /// before it is sent to the LLM, while keeping the canonical transcript intact
 /// or folding older turns into summary checkpoints.
@@ -43,6 +64,16 @@ public protocol AgentContextCompactor: Sendable {
         model: String,
         connection: LLMSnapshot,
         llm: any AgentLLMClient
+    ) async throws -> AgentCompactionResult
+
+    /// Asynchronous turn preparation with live turn context (last reported prompt token count, system prompt,
+    /// and tool definitions). Defaults to forwarding to `prepareTurn(messages:model:connection:llm:)`.
+    func prepareTurn(
+        messages: [ChatMessage],
+        model: String,
+        connection: LLMSnapshot,
+        llm: any AgentLLMClient,
+        turnContext: AgentCompactionContext
     ) async throws -> AgentCompactionResult
 
     /// On-demand compaction: folds everything since the last summary checkpoint into a new
@@ -68,6 +99,16 @@ public extension AgentContextCompactor {
             requestMessages: compact(messages),
             spend: .zero
         )
+    }
+
+    func prepareTurn(
+        messages: [ChatMessage],
+        model: String,
+        connection: LLMSnapshot,
+        llm: any AgentLLMClient,
+        turnContext: AgentCompactionContext
+    ) async throws -> AgentCompactionResult {
+        try await prepareTurn(messages: messages, model: model, connection: connection, llm: llm)
     }
 
     func compactNow(
@@ -275,6 +316,18 @@ public struct LLMSummaryConfig: Codable, Sendable, Equatable {
     /// checkpoint. When `false`, it is folded into the summary with everything else, so the
     /// checkpoint leads the compacted history.
     public var preservesInitialUserMessage: Bool
+    /// Optional prompt-token ceiling above which `prepareTurn` triggers a summary early,
+    /// using `AgentCompactionContext.lastPromptTokens` reported by the previous round.
+    public var tokenThreshold: Int?
+    /// Minimum tool-calling turns that must accumulate past `tailTurns` after the last checkpoint
+    /// before `tokenThreshold` can trigger again, preventing compaction thrashing when the
+    /// post-compaction baseline approaches `tokenThreshold`.
+    public var minTurnsBetweenSummaries: Int
+    /// When `true` and summarizing with the turn's own model (`summarizerModel` is nil or equals
+    /// the turn model), appends the summarization instruction onto the existing conversation prefix
+    /// (carrying the turn's system prompt and tools) so providers can serve the folded history from
+    /// their warm prompt cache instead of re-reading an uncached standalone transcript.
+    public var inConversationSummary: Bool
 
     public static let defaultAccumulateTurns = 21
     public static let defaultHybridAccumulateTurns = 43
@@ -285,20 +338,27 @@ public struct LLMSummaryConfig: Codable, Sendable, Equatable {
         tailTurns: Int = Self.defaultTailTurns,
         summarizerModel: String? = nil,
         customPrompt: String? = nil,
-        preservesInitialUserMessage: Bool = true
+        preservesInitialUserMessage: Bool = true,
+        tokenThreshold: Int? = nil,
+        minTurnsBetweenSummaries: Int = 1,
+        inConversationSummary: Bool = false
     ) {
         self.accumulateTurns = max(1, accumulateTurns)
         self.tailTurns = max(0, tailTurns)
         self.summarizerModel = summarizerModel
         self.customPrompt = customPrompt
         self.preservesInitialUserMessage = preservesInitialUserMessage
+        self.tokenThreshold = tokenThreshold.flatMap { $0 > 0 ? $0 : nil }
+        self.minTurnsBetweenSummaries = max(1, minTurnsBetweenSummaries)
+        self.inConversationSummary = inConversationSummary
     }
 
     private enum CodingKeys: String, CodingKey {
         case accumulateTurns, tailTurns, summarizerModel, customPrompt, preservesInitialUserMessage
+        case tokenThreshold, minTurnsBetweenSummaries, inConversationSummary
     }
 
-    /// Configurations encoded before `preservesInitialUserMessage` existed decode as preserving it.
+    /// Older encodings decode with defaults for fields added later.
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.init(
@@ -307,7 +367,10 @@ public struct LLMSummaryConfig: Codable, Sendable, Equatable {
             summarizerModel: try container.decodeIfPresent(String.self, forKey: .summarizerModel),
             customPrompt: try container.decodeIfPresent(String.self, forKey: .customPrompt),
             preservesInitialUserMessage: try container.decodeIfPresent(Bool.self, forKey: .preservesInitialUserMessage)
-                ?? true
+                ?? true,
+            tokenThreshold: try container.decodeIfPresent(Int.self, forKey: .tokenThreshold),
+            minTurnsBetweenSummaries: try container.decodeIfPresent(Int.self, forKey: .minTurnsBetweenSummaries) ?? 1,
+            inConversationSummary: try container.decodeIfPresent(Bool.self, forKey: .inConversationSummary) ?? false
         )
     }
 }
@@ -353,14 +416,20 @@ public struct LLMSummaryCompactor: AgentContextCompactor, Codable, Sendable, Equ
         tailTurns: Int = LLMSummaryConfig.defaultTailTurns,
         summarizerModel: String? = nil,
         customPrompt: String? = nil,
-        preservesInitialUserMessage: Bool = true
+        preservesInitialUserMessage: Bool = true,
+        tokenThreshold: Int? = nil,
+        minTurnsBetweenSummaries: Int = 1,
+        inConversationSummary: Bool = false
     ) {
         self.config = LLMSummaryConfig(
             accumulateTurns: accumulateTurns,
             tailTurns: tailTurns,
             summarizerModel: summarizerModel,
             customPrompt: customPrompt,
-            preservesInitialUserMessage: preservesInitialUserMessage
+            preservesInitialUserMessage: preservesInitialUserMessage,
+            tokenThreshold: tokenThreshold,
+            minTurnsBetweenSummaries: minTurnsBetweenSummaries,
+            inConversationSummary: inConversationSummary
         )
     }
 
@@ -373,6 +442,22 @@ public struct LLMSummaryCompactor: AgentContextCompactor, Codable, Sendable, Equ
         model: String,
         connection: LLMSnapshot,
         llm: any AgentLLMClient
+    ) async throws -> AgentCompactionResult {
+        try await prepareTurn(
+            messages: messages,
+            model: model,
+            connection: connection,
+            llm: llm,
+            turnContext: AgentCompactionContext()
+        )
+    }
+
+    public func prepareTurn(
+        messages: [ChatMessage],
+        model: String,
+        connection: LLMSnapshot,
+        llm: any AgentLLMClient,
+        turnContext: AgentCompactionContext
     ) async throws -> AgentCompactionResult {
         guard !messages.isEmpty else {
             return AgentCompactionResult(canonicalMessages: [], requestMessages: [], spend: .zero)
@@ -393,8 +478,16 @@ public struct LLMSummaryCompactor: AgentContextCompactor, Codable, Sendable, Equ
             }
         }
 
-        let threshold = config.accumulateTurns + config.tailTurns
-        guard turnStartIndices.count >= threshold else {
+        let turnThreshold = config.accumulateTurns + config.tailTurns
+        let hitTurnThreshold = turnStartIndices.count >= turnThreshold
+        let hitTokenThreshold: Bool = {
+            guard let limit = config.tokenThreshold,
+                  let lastPromptTokens = turnContext.lastPromptTokens,
+                  lastPromptTokens >= limit
+            else { return false }
+            return turnStartIndices.count >= config.tailTurns + config.minTurnsBetweenSummaries
+        }()
+        guard hitTurnThreshold || hitTokenThreshold else {
             return AgentCompactionResult(
                 canonicalMessages: messages,
                 requestMessages: messages,
@@ -426,7 +519,8 @@ public struct LLMSummaryCompactor: AgentContextCompactor, Codable, Sendable, Equ
             sliceEndExclusive: sliceEndExclusive,
             model: model,
             connection: connection,
-            llm: llm
+            llm: llm,
+            turnContext: turnContext
         )
     }
 
@@ -470,7 +564,8 @@ public struct LLMSummaryCompactor: AgentContextCompactor, Codable, Sendable, Equ
         sliceEndExclusive: Int,
         model: String,
         connection: LLMSnapshot,
-        llm: any AgentLLMClient
+        llm: any AgentLLMClient,
+        turnContext: AgentCompactionContext = AgentCompactionContext()
     ) async throws -> AgentCompactionResult {
         // Preserve initial user message(s) at the very beginning of the conversation (`o_user`).
         let firstUserIndex = messages.firstIndex(where: { $0.role == "user" && !Self.isCheckpoint($0) })
@@ -514,17 +609,48 @@ public struct LLMSummaryCompactor: AgentContextCompactor, Codable, Sendable, Equ
         let summaryModel = (config.summarizerModel?.isEmpty == false) ? config.summarizerModel! : model
         let systemPrompt = config.customPrompt ?? Self.defaultSummarizerSystemPrompt
 
-        let summaryRequest = ChatCompletionRequest(
-            model: summaryModel,
-            messages: [
-                ChatMessage(role: "system", content: systemPrompt),
-                ChatMessage(role: "user", content: transcriptText)
-            ],
-            tools: nil,
-            tool_choice: nil,
-            temperature: 0.0,
-            usage: connection.requestProviderCost ? UsageRequest() : nil
-        )
+        let prefix = Array(messages[0..<sliceEndExclusive])
+        let useInConversation = config.inConversationSummary
+            && summaryModel == model
+            && Self.hasBalancedToolCalls(prefix)
+
+        let summaryRequest: ChatCompletionRequest
+        if useInConversation {
+            var requestMessages: [ChatMessage] = []
+            if let activeSystem = turnContext.systemPrompt, !activeSystem.isEmpty {
+                requestMessages.append(ChatMessage(role: "system", content: activeSystem))
+            }
+            requestMessages.append(contentsOf: prefix)
+            requestMessages.append(ChatMessage(
+                role: "user",
+                content: """
+                \(systemPrompt)
+
+                Produce the summary covering the conversation above up to this point. \
+                Do not call any tools; output only the summary text.
+                """
+            ))
+            summaryRequest = ChatCompletionRequest(
+                model: summaryModel,
+                messages: requestMessages,
+                tools: turnContext.tools,
+                tool_choice: nil,
+                temperature: 0.0,
+                usage: connection.requestProviderCost ? UsageRequest() : nil
+            )
+        } else {
+            summaryRequest = ChatCompletionRequest(
+                model: summaryModel,
+                messages: [
+                    ChatMessage(role: "system", content: systemPrompt),
+                    ChatMessage(role: "user", content: transcriptText)
+                ],
+                tools: nil,
+                tool_choice: nil,
+                temperature: 0.0,
+                usage: connection.requestProviderCost ? UsageRequest() : nil
+            )
+        }
 
         let response = try await llm.complete(summaryRequest, connection: connection)
         let summarySpend = Pricing.spend(model: summaryModel, usage: response.usage, prices: connection.prices)
@@ -563,6 +689,28 @@ public struct LLMSummaryCompactor: AgentContextCompactor, Codable, Sendable, Equ
     public static func isCheckpoint(_ message: ChatMessage) -> Bool {
         guard message.role == "user", let content = message.content else { return false }
         return content.hasPrefix(checkpointHeader)
+    }
+
+    /// Verifies that every assistant tool call in `slice` is answered by a matching tool result
+    /// before the next non-tool message, so appending a user summary directive is wire-valid.
+    internal static func hasBalancedToolCalls(_ slice: [ChatMessage]) -> Bool {
+        var pending: Set<String> = []
+        for msg in slice {
+            switch msg.role {
+            case "assistant":
+                guard pending.isEmpty else { return false }
+                for call in msg.tool_calls ?? [] {
+                    guard !call.id.isEmpty, pending.insert(call.id).inserted else { return false }
+                }
+            case "tool":
+                guard let id = msg.tool_call_id, pending.remove(id) != nil else { return false }
+            case "user":
+                guard pending.isEmpty else { return false }
+            default:
+                return false
+            }
+        }
+        return pending.isEmpty
     }
 
     internal static func renderTranscript(initialUserContext: String, slice: [ChatMessage]) -> String {
@@ -644,7 +792,10 @@ public struct HybridCompactionConfig: Codable, Sendable, Equatable {
         tailTurns: Int = LLMSummaryConfig.defaultTailTurns,
         summarizerModel: String? = nil,
         customPrompt: String? = nil,
-        preservesInitialUserMessage: Bool = true
+        preservesInitialUserMessage: Bool = true,
+        tokenThreshold: Int? = nil,
+        minTurnsBetweenSummaries: Int = 1,
+        inConversationSummary: Bool = false
     ) {
         self.masking = ObservationMaskingConfig(
             window: maskWindow,
@@ -657,7 +808,10 @@ public struct HybridCompactionConfig: Codable, Sendable, Equatable {
             tailTurns: tailTurns,
             summarizerModel: summarizerModel,
             customPrompt: customPrompt,
-            preservesInitialUserMessage: preservesInitialUserMessage
+            preservesInitialUserMessage: preservesInitialUserMessage,
+            tokenThreshold: tokenThreshold,
+            minTurnsBetweenSummaries: minTurnsBetweenSummaries,
+            inConversationSummary: inConversationSummary
         )
     }
 }
@@ -680,12 +834,29 @@ public struct HybridCompactor: AgentContextCompactor, Codable, Sendable, Equatab
         connection: LLMSnapshot,
         llm: any AgentLLMClient
     ) async throws -> AgentCompactionResult {
-        // Step 1: Run LLM-Summary over the UNMASKED canonical messages if the N + M turn threshold is reached.
+        try await prepareTurn(
+            messages: messages,
+            model: model,
+            connection: connection,
+            llm: llm,
+            turnContext: AgentCompactionContext()
+        )
+    }
+
+    public func prepareTurn(
+        messages: [ChatMessage],
+        model: String,
+        connection: LLMSnapshot,
+        llm: any AgentLLMClient,
+        turnContext: AgentCompactionContext
+    ) async throws -> AgentCompactionResult {
+        // Step 1: Run LLM-Summary over the UNMASKED canonical messages if the turn or token threshold is reached.
         let summaryResult = try await LLMSummaryCompactor(config: config.summary).prepareTurn(
             messages: messages,
             model: model,
             connection: connection,
-            llm: llm
+            llm: llm,
+            turnContext: turnContext
         )
 
         // Step 2: Apply rolling-window Observation Masking to the resulting canonical messages for the request.
@@ -756,7 +927,10 @@ public enum AgentCompactionStrategy: AgentContextCompactor, Codable, Sendable, E
         tailTurns: Int = LLMSummaryConfig.defaultTailTurns,
         summarizerModel: String? = nil,
         customPrompt: String? = nil,
-        preservesInitialUserMessage: Bool = true
+        preservesInitialUserMessage: Bool = true,
+        tokenThreshold: Int? = nil,
+        minTurnsBetweenSummaries: Int = 1,
+        inConversationSummary: Bool = false
     ) -> AgentCompactionStrategy {
         .llmSummary(
             LLMSummaryConfig(
@@ -764,7 +938,10 @@ public enum AgentCompactionStrategy: AgentContextCompactor, Codable, Sendable, E
                 tailTurns: tailTurns,
                 summarizerModel: summarizerModel,
                 customPrompt: customPrompt,
-                preservesInitialUserMessage: preservesInitialUserMessage
+                preservesInitialUserMessage: preservesInitialUserMessage,
+                tokenThreshold: tokenThreshold,
+                minTurnsBetweenSummaries: minTurnsBetweenSummaries,
+                inConversationSummary: inConversationSummary
             )
         )
     }
@@ -780,7 +957,10 @@ public enum AgentCompactionStrategy: AgentContextCompactor, Codable, Sendable, E
         tailTurns: Int = LLMSummaryConfig.defaultTailTurns,
         summarizerModel: String? = nil,
         customPrompt: String? = nil,
-        preservesInitialUserMessage: Bool = true
+        preservesInitialUserMessage: Bool = true,
+        tokenThreshold: Int? = nil,
+        minTurnsBetweenSummaries: Int = 1,
+        inConversationSummary: Bool = false
     ) -> AgentCompactionStrategy {
         .hybrid(
             HybridCompactionConfig(
@@ -792,7 +972,10 @@ public enum AgentCompactionStrategy: AgentContextCompactor, Codable, Sendable, E
                 tailTurns: tailTurns,
                 summarizerModel: summarizerModel,
                 customPrompt: customPrompt,
-                preservesInitialUserMessage: preservesInitialUserMessage
+                preservesInitialUserMessage: preservesInitialUserMessage,
+                tokenThreshold: tokenThreshold,
+                minTurnsBetweenSummaries: minTurnsBetweenSummaries,
+                inConversationSummary: inConversationSummary
             )
         )
     }
@@ -816,6 +999,22 @@ public enum AgentCompactionStrategy: AgentContextCompactor, Codable, Sendable, E
         connection: LLMSnapshot,
         llm: any AgentLLMClient
     ) async throws -> AgentCompactionResult {
+        try await prepareTurn(
+            messages: messages,
+            model: model,
+            connection: connection,
+            llm: llm,
+            turnContext: AgentCompactionContext()
+        )
+    }
+
+    public func prepareTurn(
+        messages: [ChatMessage],
+        model: String,
+        connection: LLMSnapshot,
+        llm: any AgentLLMClient,
+        turnContext: AgentCompactionContext
+    ) async throws -> AgentCompactionResult {
         switch self {
         case .none:
             return AgentCompactionResult(canonicalMessages: messages, requestMessages: messages, spend: .zero)
@@ -824,21 +1023,24 @@ public enum AgentCompactionStrategy: AgentContextCompactor, Codable, Sendable, E
                 messages: messages,
                 model: model,
                 connection: connection,
-                llm: llm
+                llm: llm,
+                turnContext: turnContext
             )
         case .llmSummary(let config):
             return try await LLMSummaryCompactor(config: config).prepareTurn(
                 messages: messages,
                 model: model,
                 connection: connection,
-                llm: llm
+                llm: llm,
+                turnContext: turnContext
             )
         case .hybrid(let config):
             return try await HybridCompactor(config: config).prepareTurn(
                 messages: messages,
                 model: model,
                 connection: connection,
-                llm: llm
+                llm: llm,
+                turnContext: turnContext
             )
         }
     }

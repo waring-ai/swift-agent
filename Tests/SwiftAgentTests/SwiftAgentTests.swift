@@ -1809,6 +1809,155 @@ final class SwiftAgentTests: XCTestCase {
         XCTAssertEqual(prepared.metadata?.conversation?.sections, first.metadata?.conversation?.sections)
         XCTAssertEqual(prepared.metadata?.window?.slots.count, first.metadata?.window?.slots.count)
     }
+
+    // MARK: - Token-threshold & in-conversation compaction
+
+    func testLLMSummaryConfigDecodesNewThresholdAndInConversationFields() throws {
+        let legacy = #"{"accumulateTurns":12,"tailTurns":4}"#
+        let decoded = try JSONDecoder().decode(LLMSummaryConfig.self, from: Data(legacy.utf8))
+        XCTAssertNil(decoded.tokenThreshold)
+        XCTAssertEqual(decoded.minTurnsBetweenSummaries, 1)
+        XCTAssertFalse(decoded.inConversationSummary)
+
+        let full = LLMSummaryConfig(
+            accumulateTurns: 60,
+            tailTurns: 4,
+            tokenThreshold: 50_000,
+            minTurnsBetweenSummaries: 4,
+            inConversationSummary: true
+        )
+        let roundTripped = try JSONDecoder().decode(LLMSummaryConfig.self, from: JSONEncoder().encode(full))
+        XCTAssertEqual(roundTripped, full)
+    }
+
+    func testLLMSummaryTriggersOnTokenThresholdWithHysteresis() async throws {
+        var messages: [ChatMessage] = [ChatMessage(role: "user", content: "Goal")]
+        for i in 0..<4 {
+            messages.append(ChatMessage(
+                role: "assistant",
+                content: "Step \(i)",
+                tool_calls: [ToolCall(id: "c-\(i)", function: FunctionCall(name: "read", arguments: "{}"))]
+            ))
+            messages.append(ChatMessage(role: "tool", content: "Output \(i)", tool_call_id: "c-\(i)", name: "read"))
+        }
+
+        let compactor = LLMSummaryCompactor(
+            accumulateTurns: 30,
+            tailTurns: 2,
+            tokenThreshold: 50_000,
+            minTurnsBetweenSummaries: 3
+        )
+        let llm = MockSummaryLLMClient(summaryText: "Compact summary")
+        let connection = LLMSnapshot(baseURL: "https://example.com", apiKey: "test")
+
+        // Below tokenThreshold: does not compact.
+        let below = try await compactor.prepareTurn(
+            messages: messages,
+            model: "agent-model",
+            connection: connection,
+            llm: llm,
+            turnContext: AgentCompactionContext(lastPromptTokens: 40_000)
+        )
+        XCTAssertEqual(below.canonicalMessages, messages)
+        let callsAfterBelow = await llm.requests.count
+        XCTAssertEqual(callsAfterBelow, 0)
+
+        // Above tokenThreshold, but only 4 tool turns (< tailTurns 2 + minTurnsBetweenSummaries 3 = 5): hysteresis holds.
+        let held = try await compactor.prepareTurn(
+            messages: messages,
+            model: "agent-model",
+            connection: connection,
+            llm: llm,
+            turnContext: AgentCompactionContext(lastPromptTokens: 60_000)
+        )
+        XCTAssertEqual(held.canonicalMessages, messages)
+        let callsAfterHeld = await llm.requests.count
+        XCTAssertEqual(callsAfterHeld, 0)
+
+        // Add 5th tool turn (now 5 >= 2 + 3): tokenThreshold triggers!
+        messages.append(ChatMessage(
+            role: "assistant",
+            content: "Step 4",
+            tool_calls: [ToolCall(id: "c-4", function: FunctionCall(name: "read", arguments: "{}"))]
+        ))
+        messages.append(ChatMessage(role: "tool", content: "Output 4", tool_call_id: "c-4", name: "read"))
+
+        let triggered = try await compactor.prepareTurn(
+            messages: messages,
+            model: "agent-model",
+            connection: connection,
+            llm: llm,
+            turnContext: AgentCompactionContext(lastPromptTokens: 60_000)
+        )
+        let callsAfterTrigger = await llm.requests.count
+        XCTAssertEqual(callsAfterTrigger, 1)
+        XCTAssertTrue(triggered.canonicalMessages.contains(where: LLMSummaryCompactor.isCheckpoint))
+        // Keeps the trailing 2 tool turns (4 messages) after the checkpoint + initial user goal.
+        XCTAssertEqual(triggered.canonicalMessages.count, 6)
+    }
+
+    func testInConversationSummaryReusesPrefixAndToolsForSameModelAndFallsBackForOverrideModel() async throws {
+        var messages: [ChatMessage] = [ChatMessage(role: "user", content: "Goal")]
+        for i in 0..<3 {
+            messages.append(ChatMessage(
+                role: "assistant",
+                content: "Step \(i)",
+                tool_calls: [ToolCall(id: "c-\(i)", function: FunctionCall(name: "read", arguments: "{}"))]
+            ))
+            messages.append(ChatMessage(role: "tool", content: "Output \(i)", tool_call_id: "c-\(i)", name: "read"))
+        }
+        let tool = AgentToolDefinition(name: "read", description: "Read", parameters: .object(["type": .string("object")])).chatTool
+        let turnContext = AgentCompactionContext(lastPromptTokens: 80_000, systemPrompt: "You are the Manager.", tools: [tool])
+        let connection = LLMSnapshot(baseURL: "https://example.com", apiKey: "test")
+
+        // Same model: preserves system prompt, native conversation prefix, and tools for prompt-cache reuse.
+        let sameModelLLM = MockSummaryLLMClient(summaryText: "In-conv summary")
+        let inConv = LLMSummaryCompactor(
+            accumulateTurns: 2,
+            tailTurns: 1,
+            preservesInitialUserMessage: false,
+            inConversationSummary: true
+        )
+        let res = try await inConv.prepareTurn(
+            messages: messages,
+            model: "claude-sonnet",
+            connection: connection,
+            llm: sameModelLLM,
+            turnContext: turnContext
+        )
+        XCTAssertTrue(LLMSummaryCompactor.isCheckpoint(res.canonicalMessages[0]))
+        let sameRequests = await sameModelLLM.requests
+        let sameReq = try XCTUnwrap(sameRequests.first)
+        XCTAssertEqual(sameReq.model, "claude-sonnet")
+        XCTAssertEqual(sameReq.tools, [tool])
+        XCTAssertEqual(sameReq.messages.first, ChatMessage(role: "system", content: "You are the Manager."))
+        // Prefix of 2 folded tool turns (user + 2*(assistant+tool) = 5 messages) followed by final summary user directive.
+        XCTAssertEqual(Array(sameReq.messages[1...5]), Array(messages[0..<5]))
+        XCTAssertEqual(sameReq.messages.last?.role, "user")
+
+        // Different summarizer model: falls back to standalone 2-message format with tools == nil.
+        let cheapModelLLM = MockSummaryLLMClient(summaryText: "Standalone summary")
+        let withCheap = LLMSummaryCompactor(
+            accumulateTurns: 2,
+            tailTurns: 1,
+            summarizerModel: "claude-haiku",
+            preservesInitialUserMessage: false,
+            inConversationSummary: true
+        )
+        _ = try await withCheap.prepareTurn(
+            messages: messages,
+            model: "claude-sonnet",
+            connection: connection,
+            llm: cheapModelLLM,
+            turnContext: turnContext
+        )
+        let cheapRequests = await cheapModelLLM.requests
+        let cheapReq = try XCTUnwrap(cheapRequests.first)
+        XCTAssertEqual(cheapReq.model, "claude-haiku")
+        XCTAssertNil(cheapReq.tools)
+        XCTAssertEqual(cheapReq.messages.count, 2)
+        XCTAssertEqual(cheapReq.messages[0].role, "system")
+    }
 }
 
 /// Leaves the oldest message out of every request without folding it.

@@ -181,6 +181,7 @@ public enum AgentLoop {
         var turnSpend = Spend.zero
         var traces: [ToolCallTrace] = []
         var iterations = 0
+        var lastPromptTokens: Int? = nil
         /// Tools whose provider reported them gone; left out of later rounds' definitions.
         var withdrawn: Set<String> = []
 
@@ -210,14 +211,25 @@ public enum AgentLoop {
             let skillTool = round.skillTool
             let toolDefs = round.tools
 
+            let priorHistory = conversation.history
+            let renderedSystem = conversation.render()
+            let turnContext = AgentCompactionContext(
+                lastPromptTokens: lastPromptTokens,
+                systemPrompt: renderedSystem.isEmpty ? nil : renderedSystem,
+                tools: toolDefs.isEmpty ? nil : toolDefs.map(\.chatTool)
+            )
             let compactionResult = try await compaction.prepareTurn(
-                messages: conversation.history,
+                messages: priorHistory,
                 model: model,
                 connection: connection,
                 llm: AttributingLLMClient(base: llm, metadata: AgentRequestMetadata(
                     agent: agent, turnID: turnID, round: iterations, purpose: .compaction
-                ))
+                )),
+                turnContext: turnContext
             )
+            if compactionResult.canonicalMessages != priorHistory {
+                lastPromptTokens = nil
+            }
             conversation.applyCompaction(compactionResult.canonicalMessages, turnID: turnID, round: iterations)
             if !compactionResult.spend.isEmpty {
                 spend += compactionResult.spend
@@ -239,6 +251,9 @@ public enum AgentLoop {
             )
 
             let response = try await llm.complete(request, connection: connection)
+            if let promptTokens = response.usage?.prompt_tokens, promptTokens > 0 {
+                lastPromptTokens = promptTokens
+            }
             let delta = Pricing.spend(model: model, usage: response.usage, prices: connection.prices)
             spend += delta
             turnSpend += delta
