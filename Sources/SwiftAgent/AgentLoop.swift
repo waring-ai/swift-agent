@@ -279,6 +279,7 @@ public enum AgentLoop {
                         tools: toolDefs,
                         skills: skills,
                         skillTool: skillTool,
+                        loadedSkillIDs: AgentSkillTool.loadedSkillIDs(in: compactionResult.requestMessages),
                         observer: observer
                     ),
                     withdrawn: &withdrawn,

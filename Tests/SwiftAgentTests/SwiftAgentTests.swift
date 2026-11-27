@@ -431,6 +431,58 @@ final class SwiftAgentTests: XCTestCase {
         XCTAssertTrue(toolResultMessage.contains("Use add_node and add_edge."))
     }
 
+    func testAgentLoopDoesNotResendASkillTheConversationStillHolds() async throws {
+        let skill = AgentSkill(
+            id: "build-workflow",
+            name: "Building Workflows",
+            description: "How to build workflows.",
+            instructions: "Use add_node and add_edge."
+        )
+        let tool = AgentSkillTool(skills: [skill])
+        let loadArguments: JSONValue = .object(["skill": .string(skill.id)])
+        let earlierLoad = try await tool.call(name: AgentSkill.loadToolName, arguments: loadArguments)
+        let history = [
+            ChatMessage(role: "user", content: "Build a workflow"),
+            ChatMessage(role: "assistant", tool_calls: [
+                ToolCall(id: "earlier", function: FunctionCall(name: AgentSkill.loadToolName, arguments: #"{"skill":"build-workflow"}"#))
+            ]),
+            ChatMessage(role: "tool", content: earlierLoad, tool_call_id: "earlier", name: AgentSkill.loadToolName),
+            ChatMessage(role: "assistant", content: "Built."),
+        ]
+        XCTAssertEqual(AgentSkillTool.loadedSkillIDs(in: history), [skill.id])
+        XCTAssertEqual(AgentSkillTool.loadedSkillIDs(in: [history[0], history[3]]), [])
+
+        func loadAgain(after history: [ChatMessage]) async throws -> String {
+            let llm = ScriptedLLMClient([
+                ChatCompletionResponse(choices: [Choice(message: ChatMessage(
+                    role: "assistant",
+                    tool_calls: [
+                        ToolCall(id: "again", function: FunctionCall(name: AgentSkill.loadToolName, arguments: #"{"skill":"build-workflow"}"#))
+                    ]
+                ))]),
+                ChatCompletionResponse(choices: [Choice(message: ChatMessage(role: "assistant", content: "done"))])
+            ])
+            let result = try await AgentLoop.runConversationalTurn(
+                history: history,
+                userPrompt: "Build another",
+                model: "test-model",
+                connection: LLMSnapshot(baseURL: "https://example.com", apiKey: "test"),
+                llm: llm,
+                provider: StaticAgentToolProvider(systemPrompt: "", tools: [], skills: [skill])
+            )
+            return result.messages.last(where: { $0.tool_call_id == "again" })?.content ?? ""
+        }
+
+        // Still in the conversation: the agent is pointed at its copy.
+        let repeated = try await loadAgain(after: history)
+        XCTAssertTrue(repeated.contains("already loaded"))
+        XCTAssertFalse(repeated.contains("Use add_node and add_edge."))
+
+        // Folded away (here, never there): the whole text is sent.
+        let fresh = try await loadAgain(after: [history[0], history[3]])
+        XCTAssertTrue(fresh.contains("Use add_node and add_edge."))
+    }
+
     func testAgentLoopReportsMalformedToolArgumentsWithoutRunningTool() async throws {
         let llm = MalformedArgumentsLLMClient()
         let result = try await AgentLoop.runConversationalTurn(

@@ -18,6 +18,9 @@ extension AgentLoop {
         var readOnlyNames: Set<String>
         var skills: [AgentSkill]
         var skillTool: AgentSkillTool
+        /// The skills whose instructions the conversation the model was sent already holds; loading one again
+        /// returns a pointer to that copy instead of the whole text.
+        var loadedSkillIDs: Set<String>
         var observer: AgentLoopObserver
 
         init(
@@ -25,6 +28,7 @@ extension AgentLoop {
             tools: [AgentToolDefinition],
             skills: [AgentSkill],
             skillTool: AgentSkillTool,
+            loadedSkillIDs: Set<String> = [],
             observer: AgentLoopObserver
         ) {
             self.provider = provider
@@ -37,6 +41,7 @@ extension AgentLoop {
             self.readOnlyNames = readOnlyNames
             self.skills = skills
             self.skillTool = skillTool
+            self.loadedSkillIDs = loadedSkillIDs
             self.observer = observer
         }
     }
@@ -169,7 +174,11 @@ extension AgentLoop {
                 + summarize(arguments.stringValue ?? arguments.displayText, limit: 200)
         } else if name == AgentSkill.loadToolName, !round.skills.isEmpty {
             do {
-                result = try await round.skillTool.call(name: name, arguments: arguments)
+                result = try await round.skillTool.call(
+                    name: name,
+                    arguments: arguments,
+                    alreadyLoaded: round.loadedSkillIDs
+                )
             } catch {
                 if error is CancellationError { throw error }
                 result = "ERROR: \(error)"

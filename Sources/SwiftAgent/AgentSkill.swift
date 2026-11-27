@@ -88,6 +88,12 @@ public struct AgentSkillTool: AgentTool {
     }
 
     public func call(name: String, arguments: JSONValue) async throws -> String {
+        try await call(name: name, arguments: arguments, alreadyLoaded: [])
+    }
+
+    /// Answers `load_skill` like `call(name:arguments:)`, except that a skill whose id is in `alreadyLoaded` is
+    /// not sent again: the agent is pointed at the copy it already has, which saves resending the whole text.
+    public func call(name: String, arguments: JSONValue, alreadyLoaded: Set<String>) async throws -> String {
         guard name == AgentSkill.loadToolName else {
             return "Error: unknown skill tool '\(name)'."
         }
@@ -97,8 +103,14 @@ public struct AgentSkillTool: AgentTool {
             return "Error: `skill` is required. Available skills: \(valid)."
         }
         if let match = byID[requested] ?? skills.first(where: { $0.id.lowercased() == requested.lowercased() || $0.name.lowercased() == requested.lowercased() }) {
+            if alreadyLoaded.contains(match.id) {
+                return """
+                The skill `\(match.id)` is already loaded: its instructions are in the result of your earlier \
+                \(AgentSkill.loadToolName) call in this conversation. Follow them from there.
+                """
+            }
             return """
-            # Skill: \(match.name) (`\(match.id)`)
+            \(Self.header(for: match))
             \(match.description)
 
             \(match.instructions)
@@ -106,5 +118,26 @@ public struct AgentSkillTool: AgentTool {
         }
         let valid = skills.map(\.id).joined(separator: ", ")
         return "Error: unknown skill '\(requested)'. Available skills: \(valid)."
+    }
+
+    /// The ids of the skills whose full instructions `messages` still hold, as `load_skill` results. A result a
+    /// summary folded away, or that masking replaced, no longer counts, so the skill can be loaded again.
+    public static func loadedSkillIDs(in messages: [ChatMessage]) -> Set<String> {
+        var ids: Set<String> = []
+        for message in messages where message.role == "tool" && message.name == AgentSkill.loadToolName {
+            guard let content = message.content,
+                  let firstLine = content.split(separator: "\n", maxSplits: 1).first,
+                  firstLine.hasPrefix("# Skill: "),
+                  firstLine.hasSuffix("`)"),
+                  let open = firstLine.range(of: "(`", options: .backwards)
+            else { continue }
+            ids.insert(String(firstLine[open.upperBound..<firstLine.index(firstLine.endIndex, offsetBy: -2)]))
+        }
+        return ids
+    }
+
+    /// The first line of a loaded skill's text, which `loadedSkillIDs(in:)` reads the id back from.
+    private static func header(for skill: AgentSkill) -> String {
+        "# Skill: \(skill.name) (`\(skill.id)`)"
     }
 }
