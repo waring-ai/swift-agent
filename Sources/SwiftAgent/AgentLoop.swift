@@ -216,7 +216,13 @@ public enum AgentLoop {
             let turnContext = AgentCompactionContext(
                 lastPromptTokens: lastPromptTokens,
                 systemPrompt: renderedSystem.isEmpty ? nil : renderedSystem,
-                tools: toolDefs.isEmpty ? nil : toolDefs.map(\.chatTool)
+                tools: toolDefs.isEmpty ? nil : toolDefs.map(\.chatTool),
+                prompt: AgentContext(
+                    id: conversation.id,
+                    sections: conversation.sections,
+                    separator: conversation.separator,
+                    entries: []
+                )
             )
             let compactionResult = try await compaction.prepareTurn(
                 messages: priorHistory,
@@ -498,12 +504,19 @@ public extension AgentLoop {
     ///
     /// The summary request carries `AgentRequestMetadata` naming `agent` with the
     /// `.compaction` purpose, as compaction within a turn does.
+    ///
+    /// Pass the `provider` the conversation's turns ran with so that an
+    /// in-conversation summary (`LLMSummaryConfig.inConversationSummary`) sends
+    /// the turns' prompt and tools: the request is then the last turn's with the
+    /// summary directive after it, and the provider serves it from its prompt
+    /// cache. Without one, the summary is a standalone transcript.
     static func compact(
         history: [ChatMessage],
         model: String,
         compaction: any AgentContextCompactor = AgentCompactionStrategy.none,
         connection: LLMSnapshot,
         llm: any AgentLLMClient,
+        provider: (any AgentToolProvider)? = nil,
         agent: AgentIdentity? = nil
     ) async throws -> AgentCompactionResult {
         try await compaction.compactNow(
@@ -512,7 +525,8 @@ public extension AgentLoop {
             connection: connection,
             llm: AttributingLLMClient(base: llm, metadata: AgentRequestMetadata(
                 agent: agent, turnID: UUID().uuidString, purpose: .compaction
-            ))
+            )),
+            turnContext: await compactionContext(prompt: nil, provider: provider)
         )
     }
 
@@ -520,12 +534,17 @@ public extension AgentLoop {
     /// is removed: the folded entries are marked summarized and the summary is
     /// added where they were, named with the summary request's turn ID. Pass
     /// the result's `context` to the next turn.
+    ///
+    /// With the `provider` its turns ran with, an in-conversation summary sends
+    /// the prompt `context` was last sent with and the provider's tools, as
+    /// `compact(history:)` describes.
     static func compact(
         context: AgentContext,
         model: String,
         compaction: any AgentContextCompactor = AgentCompactionStrategy.none,
         connection: LLMSnapshot,
         llm: any AgentLLMClient,
+        provider: (any AgentToolProvider)? = nil,
         agent: AgentIdentity? = nil
     ) async throws -> AgentContextCompactionResult {
         let turnID = UUID().uuidString
@@ -535,7 +554,8 @@ public extension AgentLoop {
             connection: connection,
             llm: AttributingLLMClient(base: llm, metadata: AgentRequestMetadata(
                 agent: agent, turnID: turnID, purpose: .compaction
-            ))
+            )),
+            turnContext: await compactionContext(prompt: context, provider: provider)
         )
         var compacted = context
         compacted.applyCompaction(result.canonicalMessages, turnID: turnID)
@@ -543,6 +563,30 @@ public extension AgentLoop {
             context: compacted,
             spend: result.spend,
             didCompact: compacted.history != context.history
+        )
+    }
+
+    /// What a between-turns summary knows of the turn it follows: the prompt that turn sent, which `prompt` holds
+    /// when it is a context a turn has run in, else the provider's own, and the provider's tools. Nothing without a
+    /// provider, so the summary is a standalone transcript.
+    private static func compactionContext(
+        prompt: AgentContext?,
+        provider: (any AgentToolProvider)?
+    ) async -> AgentCompactionContext {
+        guard let provider else { return AgentCompactionContext() }
+        let round = await composeRound(provider: provider)
+        let sent = prompt.flatMap { $0.isEmpty ? nil : $0 }
+        let sections = AgentContext(
+            id: prompt?.id,
+            sections: sent?.sections ?? round.sections,
+            separator: sent?.separator ?? round.separator,
+            entries: []
+        )
+        let rendered = sections.render()
+        return AgentCompactionContext(
+            systemPrompt: rendered.isEmpty ? nil : rendered,
+            tools: round.tools.isEmpty ? nil : round.tools.map(\.chatTool),
+            prompt: sections
         )
     }
 }

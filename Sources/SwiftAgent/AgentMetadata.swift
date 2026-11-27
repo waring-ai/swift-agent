@@ -62,15 +62,24 @@ public struct AgentRequestMetadata: Sendable, Equatable, Codable {
     }
 }
 
-/// Stamps requests that carry no metadata yet, so calls a compactor makes on
-/// the loop's behalf are attributed to the turn they serve.
+/// Stamps requests with the agent, turn and round they serve where they don't
+/// name them yet, so calls a compactor makes on the loop's behalf are
+/// attributed to the turn they serve. A request that describes itself, as an
+/// in-conversation summary describes its conversation, keeps that.
 struct AttributingLLMClient: AgentLLMClient {
     let base: any AgentLLMClient
     let metadata: AgentRequestMetadata
 
     func complete(_ request: ChatCompletionRequest, connection: LLMSnapshot) async throws -> ChatCompletionResponse {
         var request = request
-        if request.metadata == nil { request.metadata = metadata }
+        if var own = request.metadata {
+            own.agent = own.agent ?? metadata.agent
+            own.turnID = own.turnID ?? metadata.turnID
+            own.round = own.round ?? metadata.round
+            request.metadata = own
+        } else {
+            request.metadata = metadata
+        }
         return try await base.complete(request, connection: connection)
     }
 }

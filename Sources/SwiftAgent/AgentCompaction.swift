@@ -38,15 +38,21 @@ public struct AgentCompactionContext: Sendable, Equatable {
     public var systemPrompt: String?
     /// Tool definitions of the active turn, reused by in-conversation summaries so prefix cache keys match.
     public var tools: [ChatTool]?
+    /// The active turn's prompt as its sections, without entries. An in-conversation summary describes its request
+    /// as this conversation, so a client that sends the prompt by section (Agent Portal cuts it into cache blocks
+    /// there) sends the summary's prompt exactly as it sent the turn's. Its rendering stands in for `systemPrompt`.
+    public var prompt: AgentContext?
 
     public init(
         lastPromptTokens: Int? = nil,
         systemPrompt: String? = nil,
-        tools: [ChatTool]? = nil
+        tools: [ChatTool]? = nil,
+        prompt: AgentContext? = nil
     ) {
         self.lastPromptTokens = lastPromptTokens
         self.systemPrompt = systemPrompt
         self.tools = tools
+        self.prompt = prompt
     }
 }
 
@@ -85,6 +91,17 @@ public protocol AgentContextCompactor: Sendable {
         connection: LLMSnapshot,
         llm: any AgentLLMClient
     ) async throws -> AgentCompactionResult
+
+    /// On-demand compaction with the context of the turn the conversation was last sent in: its prompt and tools.
+    /// An in-conversation summary then extends that turn's request, so the provider serves the folded history from
+    /// its prompt cache. Defaults to forwarding to `compactNow(messages:model:connection:llm:)`.
+    func compactNow(
+        messages: [ChatMessage],
+        model: String,
+        connection: LLMSnapshot,
+        llm: any AgentLLMClient,
+        turnContext: AgentCompactionContext
+    ) async throws -> AgentCompactionResult
 }
 
 public extension AgentContextCompactor {
@@ -120,19 +137,31 @@ public extension AgentContextCompactor {
         try await compactNowWithDefaultSummarizer(messages: messages, model: model, connection: connection, llm: llm)
     }
 
+    func compactNow(
+        messages: [ChatMessage],
+        model: String,
+        connection: LLMSnapshot,
+        llm: any AgentLLMClient,
+        turnContext: AgentCompactionContext
+    ) async throws -> AgentCompactionResult {
+        try await compactNow(messages: messages, model: model, connection: connection, llm: llm)
+    }
+
     /// Strategies without a summarizer of their own fold with a default `LLMSummaryCompactor`,
     /// then project the result through `compact(_:)` as usual.
     internal func compactNowWithDefaultSummarizer(
         messages: [ChatMessage],
         model: String,
         connection: LLMSnapshot,
-        llm: any AgentLLMClient
+        llm: any AgentLLMClient,
+        turnContext: AgentCompactionContext = AgentCompactionContext()
     ) async throws -> AgentCompactionResult {
         let folded = try await LLMSummaryCompactor().compactNow(
             messages: messages,
             model: model,
             connection: connection,
-            llm: llm
+            llm: llm,
+            turnContext: turnContext
         )
         return AgentCompactionResult(
             canonicalMessages: folded.canonicalMessages,
@@ -459,6 +488,26 @@ public struct LLMSummaryCompactor: AgentContextCompactor, Codable, Sendable, Equ
         llm: any AgentLLMClient,
         turnContext: AgentCompactionContext
     ) async throws -> AgentCompactionResult {
+        try await prepareTurn(
+            messages: messages,
+            model: model,
+            connection: connection,
+            llm: llm,
+            turnContext: turnContext,
+            maskedBy: nil
+        )
+    }
+
+    /// `prepareTurn` for a strategy whose requests send observations masked by `masking`, so an in-conversation
+    /// summary sends the prefix as the turn did.
+    func prepareTurn(
+        messages: [ChatMessage],
+        model: String,
+        connection: LLMSnapshot,
+        llm: any AgentLLMClient,
+        turnContext: AgentCompactionContext,
+        maskedBy masking: ObservationMaskingConfig?
+    ) async throws -> AgentCompactionResult {
         guard !messages.isEmpty else {
             return AgentCompactionResult(canonicalMessages: [], requestMessages: [], spend: .zero)
         }
@@ -520,7 +569,8 @@ public struct LLMSummaryCompactor: AgentContextCompactor, Codable, Sendable, Equ
             model: model,
             connection: connection,
             llm: llm,
-            turnContext: turnContext
+            turnContext: turnContext,
+            maskedBy: masking
         )
     }
 
@@ -529,6 +579,41 @@ public struct LLMSummaryCompactor: AgentContextCompactor, Codable, Sendable, Equ
         model: String,
         connection: LLMSnapshot,
         llm: any AgentLLMClient
+    ) async throws -> AgentCompactionResult {
+        try await compactNow(
+            messages: messages,
+            model: model,
+            connection: connection,
+            llm: llm,
+            turnContext: AgentCompactionContext()
+        )
+    }
+
+    public func compactNow(
+        messages: [ChatMessage],
+        model: String,
+        connection: LLMSnapshot,
+        llm: any AgentLLMClient,
+        turnContext: AgentCompactionContext
+    ) async throws -> AgentCompactionResult {
+        try await compactNow(
+            messages: messages,
+            model: model,
+            connection: connection,
+            llm: llm,
+            turnContext: turnContext,
+            maskedBy: nil
+        )
+    }
+
+    /// `compactNow` for a strategy whose requests send observations masked by `masking`.
+    func compactNow(
+        messages: [ChatMessage],
+        model: String,
+        connection: LLMSnapshot,
+        llm: any AgentLLMClient,
+        turnContext: AgentCompactionContext,
+        maskedBy masking: ObservationMaskingConfig?
     ) async throws -> AgentCompactionResult {
         let lastCheckpointIndex = messages.lastIndex(where: { Self.isCheckpoint($0) })
         // Fold through the end of the conversation, except trailing user prompts still awaiting a reply.
@@ -551,7 +636,9 @@ public struct LLMSummaryCompactor: AgentContextCompactor, Codable, Sendable, Equ
             sliceEndExclusive: end,
             model: model,
             connection: connection,
-            llm: llm
+            llm: llm,
+            turnContext: turnContext,
+            maskedBy: masking
         )
     }
 
@@ -565,7 +652,8 @@ public struct LLMSummaryCompactor: AgentContextCompactor, Codable, Sendable, Equ
         model: String,
         connection: LLMSnapshot,
         llm: any AgentLLMClient,
-        turnContext: AgentCompactionContext = AgentCompactionContext()
+        turnContext: AgentCompactionContext,
+        maskedBy masking: ObservationMaskingConfig?
     ) async throws -> AgentCompactionResult {
         // Preserve initial user message(s) at the very beginning of the conversation (`o_user`).
         let firstUserIndex = messages.firstIndex(where: { $0.role == "user" && !Self.isCheckpoint($0) })
@@ -610,33 +698,31 @@ public struct LLMSummaryCompactor: AgentContextCompactor, Codable, Sendable, Equ
         let systemPrompt = config.customPrompt ?? Self.defaultSummarizerSystemPrompt
 
         let prefix = Array(messages[0..<sliceEndExclusive])
+        // Without the turn's prompt or tools the request could extend no turn's, so it is a standalone transcript.
+        let knowsTheTurn = turnContext.prompt != nil || turnContext.systemPrompt != nil || turnContext.tools != nil
         let useInConversation = config.inConversationSummary
             && summaryModel == model
+            && knowsTheTurn
             && Self.hasBalancedToolCalls(prefix)
 
         let summaryRequest: ChatCompletionRequest
         if useInConversation {
-            var requestMessages: [ChatMessage] = []
-            if let activeSystem = turnContext.systemPrompt, !activeSystem.isEmpty {
-                requestMessages.append(ChatMessage(role: "system", content: activeSystem))
-            }
-            requestMessages.append(contentsOf: prefix)
-            requestMessages.append(ChatMessage(
-                role: "user",
-                content: """
-                \(systemPrompt)
+            // The prefix as the turn sent it: a strategy that masks observations in requests masks them here too.
+            let sent = masking.map { ObservationMaskingCompactor(config: $0).compact(prefix) } ?? prefix
+            summaryRequest = Self.inConversationRequest(
+                extending: sent,
+                directive: ChatMessage(
+                    role: "user",
+                    content: """
+                    \(systemPrompt)
 
-                Produce the summary covering the conversation above up to this point. \
-                Do not call any tools; output only the summary text.
-                """
-            ))
-            summaryRequest = ChatCompletionRequest(
+                    Produce the summary covering the conversation above up to this point. \
+                    Do not call any tools; output only the summary text.
+                    """
+                ),
                 model: summaryModel,
-                messages: requestMessages,
-                tools: turnContext.tools,
-                tool_choice: nil,
-                temperature: 0.0,
-                usage: connection.requestProviderCost ? UsageRequest() : nil
+                turnContext: turnContext,
+                connection: connection
             )
         } else {
             summaryRequest = ChatCompletionRequest(
@@ -683,6 +769,36 @@ public struct LLMSummaryCompactor: AgentContextCompactor, Codable, Sendable, Equ
             canonicalMessages: newCanonical,
             requestMessages: newCanonical,
             spend: summarySpend
+        )
+    }
+
+    /// A summary request that is the turn's own request with `directive` after it: the turn's prompt, `sent` and the
+    /// turn's tools. Given the turn's prompt as sections, the request's metadata describes it as that conversation,
+    /// so a client that sends the prompt by section sends it as it sent the turn's rounds.
+    static func inConversationRequest(
+        extending sent: [ChatMessage],
+        directive: ChatMessage,
+        model: String,
+        turnContext: AgentCompactionContext,
+        connection: LLMSnapshot
+    ) -> ChatCompletionRequest {
+        let system = turnContext.prompt?.render() ?? turnContext.systemPrompt ?? ""
+        let history = sent + [directive]
+        var metadata: AgentRequestMetadata?
+        if let prompt = turnContext.prompt {
+            var conversation = AgentContext(id: prompt.id, history: history)
+            conversation.sections = prompt.sections
+            conversation.separator = prompt.separator
+            metadata = AgentRequestMetadata(purpose: .compaction, conversation: conversation)
+        }
+        return ChatCompletionRequest(
+            model: model,
+            messages: (system.isEmpty ? [] : [ChatMessage(role: "system", content: system)]) + history,
+            tools: turnContext.tools,
+            tool_choice: nil,
+            temperature: 0.0,
+            usage: connection.requestProviderCost ? UsageRequest() : nil,
+            metadata: metadata
         )
     }
 
@@ -856,7 +972,8 @@ public struct HybridCompactor: AgentContextCompactor, Codable, Sendable, Equatab
             model: model,
             connection: connection,
             llm: llm,
-            turnContext: turnContext
+            turnContext: turnContext,
+            maskedBy: config.masking
         )
 
         // Step 2: Apply rolling-window Observation Masking to the resulting canonical messages for the request.
@@ -876,11 +993,29 @@ public struct HybridCompactor: AgentContextCompactor, Codable, Sendable, Equatab
         connection: LLMSnapshot,
         llm: any AgentLLMClient
     ) async throws -> AgentCompactionResult {
+        try await compactNow(
+            messages: messages,
+            model: model,
+            connection: connection,
+            llm: llm,
+            turnContext: AgentCompactionContext()
+        )
+    }
+
+    public func compactNow(
+        messages: [ChatMessage],
+        model: String,
+        connection: LLMSnapshot,
+        llm: any AgentLLMClient,
+        turnContext: AgentCompactionContext
+    ) async throws -> AgentCompactionResult {
         let summaryResult = try await LLMSummaryCompactor(config: config.summary).compactNow(
             messages: messages,
             model: model,
             connection: connection,
-            llm: llm
+            llm: llm,
+            turnContext: turnContext,
+            maskedBy: config.masking
         )
         return AgentCompactionResult(
             canonicalMessages: summaryResult.canonicalMessages,
@@ -1051,27 +1186,46 @@ public enum AgentCompactionStrategy: AgentContextCompactor, Codable, Sendable, E
         connection: LLMSnapshot,
         llm: any AgentLLMClient
     ) async throws -> AgentCompactionResult {
+        try await compactNow(
+            messages: messages,
+            model: model,
+            connection: connection,
+            llm: llm,
+            turnContext: AgentCompactionContext()
+        )
+    }
+
+    public func compactNow(
+        messages: [ChatMessage],
+        model: String,
+        connection: LLMSnapshot,
+        llm: any AgentLLMClient,
+        turnContext: AgentCompactionContext
+    ) async throws -> AgentCompactionResult {
         switch self {
         case .none, .observationMasking:
             return try await compactNowWithDefaultSummarizer(
                 messages: messages,
                 model: model,
                 connection: connection,
-                llm: llm
+                llm: llm,
+                turnContext: turnContext
             )
         case .llmSummary(let config):
             return try await LLMSummaryCompactor(config: config).compactNow(
                 messages: messages,
                 model: model,
                 connection: connection,
-                llm: llm
+                llm: llm,
+                turnContext: turnContext
             )
         case .hybrid(let config):
             return try await HybridCompactor(config: config).compactNow(
                 messages: messages,
                 model: model,
                 connection: connection,
-                llm: llm
+                llm: llm,
+                turnContext: turnContext
             )
         }
     }

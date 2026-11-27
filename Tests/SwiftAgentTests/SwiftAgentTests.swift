@@ -76,6 +76,29 @@ private actor AttributionLLMClient: AgentLLMClient {
     }
 }
 
+/// Answers turn rounds with one tool call, then a reply, and summary requests,
+/// which it tells by their purpose rather than by whether they carry tools,
+/// with a summary.
+private actor PurposeLLMClient: AgentLLMClient {
+    private(set) var turnRequests: [ChatCompletionRequest] = []
+    private(set) var summaryRequests: [ChatCompletionRequest] = []
+
+    func complete(_ request: ChatCompletionRequest, connection: LLMSnapshot) async throws -> ChatCompletionResponse {
+        guard request.metadata?.purpose != .compaction else {
+            summaryRequests.append(request)
+            return ChatCompletionResponse(choices: [Choice(message: ChatMessage(role: "assistant", content: "summary"))])
+        }
+        turnRequests.append(request)
+        if turnRequests.count == 1 {
+            return ChatCompletionResponse(choices: [Choice(message: ChatMessage(
+                role: "assistant",
+                tool_calls: [ToolCall(id: "call-1", function: FunctionCall(name: "echo", arguments: "{}"))]
+            ))])
+        }
+        return ChatCompletionResponse(choices: [Choice(message: ChatMessage(role: "assistant", content: "done"))])
+    }
+}
+
 /// Answers the first round with one malformed and one empty-argument call to
 /// `echo`, then a reply.
 private actor MalformedArgumentsLLMClient: AgentLLMClient {
@@ -2009,6 +2032,128 @@ final class SwiftAgentTests: XCTestCase {
         XCTAssertNil(cheapReq.tools)
         XCTAssertEqual(cheapReq.messages.count, 2)
         XCTAssertEqual(cheapReq.messages[0].role, "system")
+    }
+
+    // MARK: - Between-turns in-conversation compaction
+
+    func testCompactBetweenTurnsExtendsTheLastTurnsRequest() async throws {
+        let prompt = AgentContext([
+            ContextSection(id: "role", kind: .instructions, stability: .fixed, text: "You plan."),
+            ContextSection(id: "board", kind: .state, stability: .turn, text: "Cards: a")
+        ])
+        let provider = StaticAgentToolProvider(context: prompt, tools: [EchoTool()])
+        let llm = PurposeLLMClient()
+        let connection = LLMSnapshot(baseURL: "https://example.com", apiKey: "test")
+        let agent = AgentIdentity(id: "planner", name: "Planner")
+        let turn = try await AgentLoop.runConversationalTurn(
+            context: AgentContext(id: "conv", history: []),
+            userPrompt: "Plan it",
+            model: "agent-model",
+            connection: connection,
+            llm: llm,
+            provider: provider,
+            agent: agent
+        )
+
+        let result = try await AgentLoop.compact(
+            context: turn.context,
+            model: "agent-model",
+            compaction: LLMSummaryCompactor(
+                accumulateTurns: 1,
+                tailTurns: 0,
+                customPrompt: "Summarise for the planner.",
+                inConversationSummary: true
+            ),
+            connection: connection,
+            llm: llm,
+            provider: provider,
+            agent: agent
+        )
+
+        XCTAssertTrue(result.didCompact)
+        let turnRequests = await llm.turnRequests
+        let summaryRequests = await llm.summaryRequests
+        let last = try XCTUnwrap(turnRequests.last)
+        let summary = try XCTUnwrap(summaryRequests.first)
+        XCTAssertEqual(summaryRequests.count, 1)
+        // The last round's request, its reply, then the directive.
+        XCTAssertEqual(Array(summary.messages.prefix(last.messages.count)), last.messages)
+        XCTAssertEqual(summary.messages.count, last.messages.count + 2)
+        XCTAssertEqual(summary.messages[last.messages.count], ChatMessage(role: "assistant", content: "done"))
+        XCTAssertEqual(summary.messages.last?.role, "user")
+        XCTAssertTrue(summary.messages.last?.content?.hasPrefix("Summarise for the planner.") ?? false)
+        XCTAssertEqual(summary.tools, last.tools)
+        // Described as the turn's conversation, so a client cuts the prompt into the same sections.
+        let conversation = try XCTUnwrap(summary.metadata?.conversation)
+        XCTAssertEqual(conversation.sections, last.metadata?.conversation?.sections)
+        XCTAssertEqual(conversation.id, "conv")
+        XCTAssertEqual(conversation.messages(in: summary.metadata?.window), summary.messages)
+        XCTAssertEqual(summary.metadata?.purpose, .compaction)
+        XCTAssertEqual(summary.metadata?.agent, agent)
+        XCTAssertNotNil(summary.metadata?.turnID)
+    }
+
+    func testCompactBetweenTurnsWithoutAProviderSendsAStandaloneTranscript() async throws {
+        let history = [
+            ChatMessage(role: "user", content: "Goal"),
+            ChatMessage(role: "assistant", content: "Done")
+        ]
+        let llm = MockSummaryLLMClient(summaryText: "Summary")
+        _ = try await AgentLoop.compact(
+            context: AgentContext(id: "conv", history: history),
+            model: "agent-model",
+            compaction: LLMSummaryCompactor(inConversationSummary: true),
+            connection: LLMSnapshot(baseURL: "https://example.com", apiKey: "test"),
+            llm: llm
+        )
+        let requests = await llm.requests
+        let request = try XCTUnwrap(requests.first)
+        XCTAssertNil(request.tools)
+        XCTAssertEqual(request.messages.count, 2)
+        XCTAssertNil(request.metadata?.conversation)
+    }
+
+    func testHybridInConversationSummarySendsThePrefixMaskedAsTheTurnSentIt() async throws {
+        var messages: [ChatMessage] = [ChatMessage(role: "user", content: "Goal")]
+        for i in 0..<3 {
+            messages.append(ChatMessage(
+                role: "assistant",
+                content: "Step \(i)",
+                tool_calls: [ToolCall(id: "c-\(i)", function: FunctionCall(name: "read", arguments: "{}"))]
+            ))
+            messages.append(ChatMessage(
+                role: "tool",
+                content: String(repeating: "output \(i) ", count: 20),
+                tool_call_id: "c-\(i)",
+                name: "read"
+            ))
+        }
+        messages.append(ChatMessage(role: "assistant", content: "Finished"))
+        let tool = AgentToolDefinition(name: "read", description: "Read", parameters: .object(["type": .string("object")]))
+            .chatTool
+        let hybrid = HybridCompactor(config: HybridCompactionConfig(
+            maskWindow: 1,
+            accumulateTurns: 1,
+            tailTurns: 0,
+            inConversationSummary: true
+        ))
+        let llm = MockSummaryLLMClient(summaryText: "Summary")
+
+        _ = try await hybrid.compactNow(
+            messages: messages,
+            model: "agent-model",
+            connection: LLMSnapshot(baseURL: "https://example.com", apiKey: "test"),
+            llm: llm,
+            turnContext: AgentCompactionContext(tools: [tool], prompt: AgentContext(literal: "You read."))
+        )
+
+        let requests = await llm.requests
+        let request = try XCTUnwrap(requests.first)
+        let masked = hybrid.compact(messages)
+        XCTAssertNotEqual(masked, messages)
+        XCTAssertEqual(request.messages.first, ChatMessage(role: "system", content: "You read."))
+        XCTAssertEqual(Array(request.messages[1...masked.count]), masked)
+        XCTAssertEqual(request.messages.count, masked.count + 2)
     }
 }
 
