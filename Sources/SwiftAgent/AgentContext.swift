@@ -310,6 +310,14 @@ public struct AgentContext: Sendable, Equatable, Codable {
         }
     }
 
+    /// Archive by position so identical turns retain the most recent entry IDs.
+    mutating func retainActiveSuffix(count: Int) {
+        let active = entries.indices.filter { entries[$0].isActive }
+        for index in active.dropLast(count) {
+            entries[index].state = .summarized(by: nil)
+        }
+    }
+
     /// Takes on `canonical`, a compactor's rewrite of `history`, without
     /// losing anything: messages it kept at either end keep their entries,
     /// the entries in between are marked summarized, and the messages it put

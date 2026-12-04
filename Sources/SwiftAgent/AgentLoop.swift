@@ -204,7 +204,7 @@ public enum AgentLoop {
             }
             iterations += 1
 
-            let round = await composeRound(provider: provider, withdrawn: withdrawn)
+            let round = await composeRound(provider: provider, compaction: compaction, withdrawn: withdrawn)
             conversation.sections = round.sections
             conversation.separator = round.separator
             let skills = round.skills
@@ -247,6 +247,7 @@ public enum AgentLoop {
             let request = makeRequest(
                 conversation: conversation,
                 projection: compactionResult.requestMessages,
+                isHistorySuffix: compaction.usesSearchableHistory,
                 tools: toolDefs.map(\.chatTool),
                 model: model,
                 temperature: temperature,
@@ -285,6 +286,8 @@ public enum AgentLoop {
                         tools: toolDefs,
                         skills: skills,
                         skillTool: skillTool,
+                        history: compaction.usesSearchableHistory
+                            ? ContextHistoryTools(entries: conversation.entries.dropLast()) : nil,
                         loadedSkillIDs: AgentSkillTool.loadedSkillIDs(in: compactionResult.requestMessages),
                         observer: observer
                     ),
@@ -368,12 +371,13 @@ public enum AgentLoop {
         var conversation = context
         conversation.answerPendingToolCalls()
         conversation.append(ChatMessage(role: "user", parts: userContent), turnID: turnID, round: 1)
-        let round = await composeRound(provider: provider)
+        let round = await composeRound(provider: provider, compaction: compaction)
         conversation.sections = round.sections
         conversation.separator = round.separator
         return makeRequest(
             conversation: conversation,
             projection: compaction.compact(conversation.history),
+            isHistorySuffix: compaction.usesSearchableHistory,
             tools: round.tools.map(\.chatTool),
             model: model,
             temperature: temperature,
@@ -396,7 +400,11 @@ public enum AgentLoop {
         var skillTool: AgentSkillTool
     }
 
-    static func composeRound(provider: any AgentToolProvider, withdrawn: Set<String> = []) async -> Round {
+    static func composeRound(
+        provider: any AgentToolProvider,
+        compaction: any AgentContextCompactor = AgentCompactionStrategy.none,
+        withdrawn: Set<String> = []
+    ) async -> Round {
         var prompt = await provider.context()
         let skills = await provider.availableSkills()
         let skillTool = AgentSkillTool(skills: skills)
@@ -407,6 +415,10 @@ public enum AgentLoop {
         }
 
         var tools = await provider.availableTools().filter { !withdrawn.contains($0.name) }
+        if compaction.usesSearchableHistory {
+            tools.removeAll { ContextHistoryTools.names.contains($0.name) }
+            tools.append(contentsOf: ContextHistoryTools.definitions)
+        }
         if !skills.isEmpty, !tools.contains(where: { $0.name == AgentSkill.loadToolName }) {
             tools.append(contentsOf: skillTool.definitions)
         }
@@ -423,6 +435,7 @@ public enum AgentLoop {
     static func makeRequest(
         conversation: AgentContext,
         projection: [ChatMessage],
+        isHistorySuffix: Bool = false,
         tools: [ChatTool],
         model: String,
         temperature: Double,
@@ -439,7 +452,9 @@ public enum AgentLoop {
             manifest.segments = systemSegments
         }
 
-        let aligned = conversation.align(projection)
+        let aligned = isHistorySuffix
+            ? Array(conversation.entries.filter(\.isActive).suffix(projection.count))
+            : conversation.align(projection)
         var window = ContextWindow()
         for (position, message) in projection.enumerated() {
             let entry = aligned?[position]
@@ -558,7 +573,11 @@ public extension AgentLoop {
             turnContext: await compactionContext(prompt: context, provider: provider)
         )
         var compacted = context
-        compacted.applyCompaction(result.canonicalMessages, turnID: turnID)
+        if compaction.usesSearchableHistory {
+            compacted.retainActiveSuffix(count: result.requestMessages.count)
+        } else {
+            compacted.applyCompaction(result.canonicalMessages, turnID: turnID)
+        }
         return AgentContextCompactionResult(
             context: compacted,
             spend: result.spend,

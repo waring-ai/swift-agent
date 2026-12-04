@@ -21,6 +21,7 @@ extension AgentLoop {
         /// The skills whose instructions the conversation the model was sent already holds; loading one again
         /// returns a pointer to that copy instead of the whole text.
         var loadedSkillIDs: Set<String>
+        var history: ContextHistoryTools?
         var observer: AgentLoopObserver
 
         init(
@@ -28,9 +29,11 @@ extension AgentLoop {
             tools: [AgentToolDefinition],
             skills: [AgentSkill],
             skillTool: AgentSkillTool,
+            history: ContextHistoryTools? = nil,
             loadedSkillIDs: Set<String> = [],
             observer: AgentLoopObserver
         ) {
+            self.history = history
             self.provider = provider
             self.allowedNames = Set(tools.map(\.name))
             var readOnlyNames = Set(tools.filter(\.isReadOnly).map(\.name))
@@ -183,6 +186,8 @@ extension AgentLoop {
                 if error is CancellationError { throw error }
                 result = "ERROR: \(error)"
             }
+        } else if let history = round.history, ContextHistoryTools.names.contains(name) {
+            result = history.call(name, arguments: arguments)
         } else if withdrawn.contains(name) {
             result = "ERROR: \(AgentToolUnavailableError(name: name)) It has been removed from your tools."
         } else if round.allowedNames.contains(name) {

@@ -105,6 +105,11 @@ public protocol AgentContextCompactor: Sendable {
 }
 
 public extension AgentContextCompactor {
+    internal var usesSearchableHistory: Bool {
+        if case .searchableHistory = self as? AgentCompactionStrategy { return true }
+        return false
+    }
+
     func prepareTurn(
         messages: [ChatMessage],
         model: String,
@@ -1032,6 +1037,8 @@ public struct HybridCompactor: AgentContextCompactor, Codable, Sendable, Equatab
 public enum AgentCompactionStrategy: AgentContextCompactor, Codable, Sendable, Equatable {
     /// Raw agent baseline: retains all messages and tool observations in full.
     case none
+    /// Projects the latest user turns and offers search and read tools over this conversation.
+    case searchableHistory(tailTurns: Int = 3)
     /// Rolling-window environment Observation Masking (`f_mask(τ, M)`).
     case observationMasking(ObservationMaskingConfig)
     /// Trajectory folding via an LLM summarizer (`LLM-Summary`) after `N + M` turns.
@@ -1117,6 +1124,13 @@ public enum AgentCompactionStrategy: AgentContextCompactor, Codable, Sendable, E
 
     public func compact(_ messages: [ChatMessage]) -> [ChatMessage] {
         switch self {
+        case .searchableHistory(let tailTurns):
+            var remaining = max(1, tailTurns)
+            for index in messages.indices.reversed() where messages[index].role == "user" {
+                remaining -= 1
+                if remaining == 0 { return Array(messages[index...]) }
+            }
+            return messages
         case .none:
             return messages
         case .observationMasking(let config):
@@ -1151,8 +1165,8 @@ public enum AgentCompactionStrategy: AgentContextCompactor, Codable, Sendable, E
         turnContext: AgentCompactionContext
     ) async throws -> AgentCompactionResult {
         switch self {
-        case .none:
-            return AgentCompactionResult(canonicalMessages: messages, requestMessages: messages, spend: .zero)
+        case .none, .searchableHistory:
+            return AgentCompactionResult(canonicalMessages: messages, requestMessages: compact(messages))
         case .observationMasking(let config):
             return try await ObservationMaskingCompactor(config: config).prepareTurn(
                 messages: messages,
@@ -1203,6 +1217,8 @@ public enum AgentCompactionStrategy: AgentContextCompactor, Codable, Sendable, E
         turnContext: AgentCompactionContext
     ) async throws -> AgentCompactionResult {
         switch self {
+        case .searchableHistory:
+            return AgentCompactionResult(canonicalMessages: messages, requestMessages: compact(messages))
         case .none, .observationMasking:
             return try await compactNowWithDefaultSummarizer(
                 messages: messages,
