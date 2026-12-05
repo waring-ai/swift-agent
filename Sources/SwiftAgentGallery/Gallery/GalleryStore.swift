@@ -17,6 +17,8 @@ final class GalleryStore: ObservableObject {
     let scenarios: [MockScenario]
     @Published private(set) var opened: [OpenedContext] = []
     @Published var openError: String?
+    /// The interactive chat, kept so its conversation survives switching away and back.
+    let playground = ChatPlayground()
 
     private var sessions: [String: ScenarioSession] = [:]
 

@@ -3,7 +3,7 @@
 //  SwiftAgentGallery
 //
 //  One scenario: what it demonstrates, controls to run or replay it, and
-//  its run in the inspector, as a snapshot of one agent or live across all.
+//  its run as a chat, in the inspector for one agent, or live across all.
 //
 
 import SwiftAgent
@@ -14,7 +14,7 @@ import SwiftUI
 struct ScenarioDetailView: View {
     @ObservedObject var session: ScenarioSession
 
-    @State private var mode: ScenarioSession.Mode = .snapshot
+    @State private var mode: ScenarioSession.Mode = .chat
     @State private var agentID: String?
     @State private var isExporting = false
 
@@ -51,7 +51,7 @@ struct ScenarioDetailView: View {
             .labelsHidden()
             .fixedSize()
 
-            if mode == .snapshot && session.run.conversations.count > 1 {
+            if mode != .live && session.run.conversations.count > 1 {
                 Picker("Agent", selection: agentBinding) {
                     ForEach(session.run.conversations) { conversation in
                         Text(conversation.agent.name).tag(conversation.id)
@@ -94,7 +94,23 @@ struct ScenarioDetailView: View {
     @ViewBuilder
     private var content: some View {
         switch mode {
-        case .snapshot:
+        case .chat:
+            if let conversation = selectedConversation {
+                VStack(spacing: 0) {
+                    AgentChatHeader(
+                        name: conversation.agent.name,
+                        status: session.isRunning ? .working : .idle,
+                        detail: model(of: conversation.agent)
+                    )
+                    Divider()
+                    ChatTranscript(context: conversation.context)
+                }
+                .id("chat-\(conversation.id)-\(session.generation)")
+            } else {
+                ProgressView("Running \(session.scenario.title)…")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        case .inspector:
             if let conversation = selectedConversation {
                 AgentInspector(
                     context: conversation.context,
@@ -116,6 +132,10 @@ struct ScenarioDetailView: View {
     private var selectedConversation: ScenarioRun.Conversation? {
         let conversations = session.run.conversations
         return conversations.first { $0.id == agentID } ?? conversations.first
+    }
+
+    private func model(of agent: AgentIdentity) -> String? {
+        session.scenario.agents.first { $0.identity == agent }?.model
     }
 
     private var agentBinding: Binding<String> {

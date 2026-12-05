@@ -5,7 +5,7 @@
 
 import SwiftUI
 
-/// The scenarios grouped by category, filtered by `query`, and any opened files.
+/// The chat playground, the scenarios grouped by category, filtered by `query`, and any opened files.
 struct GallerySidebar: View {
     @ObservedObject var gallery: GalleryStore
     @Binding var selection: GallerySelection?
@@ -13,6 +13,20 @@ struct GallerySidebar: View {
 
     var body: some View {
         List(selection: $selection) {
+            Section("Components") {
+                Label {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Chat playground")
+                        Text("Talk to a demo agent")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } icon: {
+                    Image(systemName: "bubble.left.and.bubble.right")
+                }
+                .padding(.vertical, 2)
+                .tag(GallerySelection.playground)
+            }
             ForEach(MockScenario.Category.allCases, id: \.self) { category in
                 let scenarios = matching(in: category)
                 if !scenarios.isEmpty {

@@ -61,6 +61,8 @@ struct GalleryView: View {
                 ScenarioDetailView(session: gallery.session(for: scenario))
                     .id(id)
             }
+        case .playground:
+            ChatPlaygroundView(playground: gallery.playground)
         case .opened(let id):
             if let document = gallery.opened(id: id) {
                 OpenedContextView(document: document) {

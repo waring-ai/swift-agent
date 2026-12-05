@@ -17,8 +17,10 @@ final class ScenarioSession: ObservableObject {
 
     /// How the detail view shows a run.
     enum Mode: String, CaseIterable, Identifiable {
+        /// One agent's conversation as SwiftAgentUI's chat views show it to a person.
+        case chat = "Chat"
         /// The inspector over one agent's final conversation and its requests.
-        case snapshot = "Snapshot"
+        case inspector = "Inspector"
         /// The live inspector following the store as requests are recorded.
         case live = "Live"
 
