@@ -3,7 +3,7 @@
 //  SwiftAgentGallery
 //
 //  The gallery window: scenarios and opened files in a sidebar, the
-//  selected one in the inspector.
+//  selected one in the inspector, and a chat overlay over all of it.
 //
 
 import SwiftUI
@@ -30,7 +30,23 @@ struct GalleryView: View {
         } detail: {
             detail
         }
+        .agentChatOverlay(
+            isPresented: $gallery.isShowingOverlayChat,
+            session: gallery.overlayChat.session,
+            placeholder: "Ask about the swift-parser repository",
+            suggestions: ChatPlayground.suggestions
+        )
+        .chatToolTitles(ChatPlayground.toolTitle)
         .toolbar {
+            ToolbarItem {
+                Button {
+                    gallery.isShowingOverlayChat.toggle()
+                } label: {
+                    Label("Ask Agent", systemImage: "rectangle.topthird.inset.filled")
+                }
+                .keyboardShortcut("k")
+                .help("Chat with the demo agent over the window.")
+            }
             ToolbarItem {
                 Button {
                     isOpening = true
@@ -65,6 +81,8 @@ struct GalleryView: View {
             ChatPlaygroundView(playground: gallery.playground)
         case .workspace:
             TeamWorkspaceView(workspace: gallery.workspace)
+        case .overlay:
+            ChatOverlayView(gallery: gallery)
         case .opened(let id):
             if let document = gallery.opened(id: id) {
                 OpenedContextView(document: document) {

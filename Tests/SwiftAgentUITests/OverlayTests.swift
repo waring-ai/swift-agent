@@ -32,6 +32,25 @@ final class FloatingPanelLayoutTests: XCTestCase {
     }
 }
 
+final class FloatingModalTests: XCTestCase {
+    private typealias Modal = FloatingModal<EmptyView>
+
+    func testModalKeepsItsSizeWhenThereIsRoom() {
+        let size = Modal.fittedSize(CGSize(width: 640, height: 560), in: CGSize(width: 1_200, height: 800))
+        XCTAssertEqual(size, CGSize(width: 640, height: 560))
+    }
+
+    func testModalShrinksToFitInsideTheMargins() {
+        let size = Modal.fittedSize(CGSize(width: 640, height: 560), in: CGSize(width: 500, height: 400))
+        XCTAssertEqual(size, CGSize(width: 476, height: 376))
+    }
+
+    func testModalNeverHasANegativeSize() {
+        let size = Modal.fittedSize(CGSize(width: 640, height: 560), in: CGSize(width: 10, height: 0))
+        XCTAssertEqual(size, .zero)
+    }
+}
+
 final class ChatScrollFollowerTests: XCTestCase {
     func testScrollingUpStopsFollowingAndGrowthDoesNot() {
         var follower = ChatScrollFollower()

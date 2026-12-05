@@ -2,8 +2,9 @@
 //  FloatingPanelEnvironment.swift
 //  SwiftAgentUI
 //
-//  What a floating panel layout tells the views inside it: how much of the
-//  canvas its panels cover, and how a panel closes itself.
+//  What a floating panel layout or modal tells the views inside it: how
+//  much of the canvas its panels cover, how a panel closes itself, and
+//  whether a modal is showing.
 //
 
 import SwiftUI
@@ -41,6 +42,14 @@ extension EnvironmentValues {
         get { self[FloatingPanelDismissKey.self] }
         set { self[FloatingPanelDismissKey.self] = newValue }
     }
+
+    /// Whether the `floatingModal` a view is in is showing; false outside one. A modal's content stays alive while
+    /// hidden, so a field inside one follows this to take focus when it shows and give it up when it hides, as
+    /// `ChatComposer` does.
+    public var isFloatingModalPresented: Bool {
+        get { self[FloatingModalPresentedKey.self] }
+        set { self[FloatingModalPresentedKey.self] = newValue }
+    }
 }
 
 private struct FloatingPanelInsetsKey: EnvironmentKey {
@@ -49,6 +58,10 @@ private struct FloatingPanelInsetsKey: EnvironmentKey {
 
 private struct FloatingPanelDismissKey: EnvironmentKey {
     static let defaultValue: FloatingPanelDismissAction? = nil
+}
+
+private struct FloatingModalPresentedKey: EnvironmentKey {
+    static let defaultValue = false
 }
 
 /// A close button for the floating panel a view is in, or nothing outside one.

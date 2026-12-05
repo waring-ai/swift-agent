@@ -106,6 +106,23 @@ panels, as `AgentTeamMap` does. Panels stay alive while hidden, so a draft or a 
 Each panel gets a `dismissFloatingPanel` action, and headers inside one, including `AgentChatView`'s, show a close
 button. In a narrow window the leading panel narrows first, and a cramped bar spans the width under the panels.
 
+To talk to one agent over the whole app, put a chat overlay on the window's root view. It drops from the top centre:
+
+```swift
+@State private var isAsking = false
+
+ContentView()
+    .agentChatOverlay(isPresented: $isAsking, session: session, suggestions: ["What changed today?"])
+    .toolbar {
+        Button("Ask Agent") { isAsking.toggle() }
+            .keyboardShortcut("k")
+    }
+```
+
+The composer takes focus as the chat shows. The header's close button, a click outside and Escape close it, except
+that Escape stops the agent while it works. Like the panels, the chat stays alive while closed, so the draft survives.
+`floatingModal` is the same overlay for any content; views inside it read `isFloatingModalPresented`.
+
 | View or type | What it is |
 | --- | --- |
 | `FloatingPanelLayout` | A full-size canvas with floating leading and trailing panels and a bottom bar. |
@@ -114,6 +131,8 @@ button. In a narrow window the leading panel narrows first, and a cramped bar sp
 | `AgentRoster` | Agents in a list, indented under the agent they report to, with their status. |
 | `AgentTeamMap` | Agents as a tree on a canvas, showing who is working, kept clear of the panels. |
 | `AgentConversationPanel` | One agent's conversation to read, with its status and a menu to switch agent. |
+| `agentChatOverlay(isPresented:session:…)` | A chat with one agent in a modal that drops from the top centre of the window. |
+| `floatingModal(isPresented:width:height:content:)` | Any view in a floating modal that drops from the top centre, over a dimmed backdrop. |
 | `ConversationReplay` / `ReplayBar` | Every agent's steps in order, with a position to pause, scrub, step or play from, and the controls for it. |
 
 ### Inspect a context you already hold
@@ -177,7 +196,8 @@ failures and several agents sharing one store. **Chat** shows one agent's conver
 **Inspector** shows it in the inspector; **Replay** runs the scenario slowly into the live inspector. The **Chat
 playground** is an interactive `AgentChatView` over a pretend model, with the live inspector beside it on demand.
 The **Team workspace** runs the coordinator scenario slowly in a `FloatingPanelLayout`, with the roster, the selected
-agent's conversation and the replay bar floating over a team map. **Export…** saves a conversation as JSON, and **Open Context…** (⌘O) opens an
+agent's conversation and the replay bar floating over a team map. The **Chat overlay** page shows
+`agentChatOverlay` on the gallery window: ⌘K opens a chat with the demo agent from the top centre over any page. **Export…** saves a conversation as JSON, and **Open Context…** (⌘O) opens an
 encoded `AgentContext` or an array of chat messages.
 
 To add a scenario, write it in the matching file under `Sources/SwiftAgentGallery/Scenarios` and list it in

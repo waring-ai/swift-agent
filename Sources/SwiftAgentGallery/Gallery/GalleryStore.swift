@@ -21,6 +21,9 @@ final class GalleryStore: ObservableObject {
     let playground = ChatPlayground()
     /// The team of agents behind the floating panels page.
     let workspace = TeamWorkspace()
+    /// The agent the chat overlay talks to, over any page of the gallery.
+    let overlayChat = ChatPlayground()
+    @Published var isShowingOverlayChat = false
 
     private var sessions: [String: ScenarioSession] = [:]
 

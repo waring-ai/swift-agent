@@ -26,6 +26,7 @@ public struct ChatComposer: View {
 
     @State private var isImporting = false
     @FocusState private var isFocused: Bool
+    @Environment(\.isFloatingModalPresented) private var isModalPresented
 
     public init(
         text: Binding<String>,
@@ -81,6 +82,13 @@ public struct ChatComposer: View {
             if case .success(let urls) = result {
                 attachments += urls.compactMap(Self.attachment(for:))
             }
+        }
+        // In a floating modal, which stays alive while hidden: take focus as it shows, and never keep it hidden.
+        .onAppear {
+            if isModalPresented { isFocused = true }
+        }
+        .onChange(of: isModalPresented) { isPresented in
+            isFocused = isPresented
         }
     }
 

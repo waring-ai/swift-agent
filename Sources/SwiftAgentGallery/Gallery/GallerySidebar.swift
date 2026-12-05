@@ -5,7 +5,7 @@
 
 import SwiftUI
 
-/// The chat playground and team workspace, the scenarios grouped by category, filtered by `query`, and any opened files.
+/// The chat playground, chat overlay and team workspace, the scenarios grouped by category, filtered by `query`, and any opened files.
 struct GallerySidebar: View {
     @ObservedObject var gallery: GalleryStore
     @Binding var selection: GallerySelection?
@@ -26,6 +26,18 @@ struct GallerySidebar: View {
                 }
                 .padding(.vertical, 2)
                 .tag(GallerySelection.playground)
+                Label {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Chat overlay")
+                        Text("One agent over the window")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } icon: {
+                    Image(systemName: "rectangle.topthird.inset.filled")
+                }
+                .padding(.vertical, 2)
+                .tag(GallerySelection.overlay)
                 Label {
                     VStack(alignment: .leading, spacing: 1) {
                         Text("Team workspace")
