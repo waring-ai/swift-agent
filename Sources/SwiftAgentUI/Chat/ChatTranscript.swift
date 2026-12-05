@@ -32,31 +32,83 @@ public struct ChatTranscript<Footer: View>: View {
 
     public var body: some View {
         ScrollViewReader { proxy in
-            ScrollView {
-                ChatTimelineList(
-                    items: items,
-                    isWorking: isWorking,
-                    showsToolActivity: showsToolActivity,
-                    footer: footer
-                )
-                Color.clear
-                    .frame(height: 1)
-                    .id(Self.bottom)
+            GeometryReader { viewport in
+                ScrollView {
+                    ChatTimelineList(
+                        items: items,
+                        isWorking: isWorking,
+                        showsToolActivity: showsToolActivity,
+                        footer: footer
+                    )
+                    .background(
+                        GeometryReader { content in
+                            Color.clear.preference(
+                                key: ChatScrollMetricsKey.self,
+                                value: ChatScrollMetrics(
+                                    offset: content.frame(in: .named(Self.space)).minY,
+                                    height: content.size.height
+                                )
+                            )
+                        }
+                    )
+                    Color.clear
+                        .frame(height: 1)
+                        .id(Self.bottom)
+                }
+                .coordinateSpace(name: Self.space)
+                .onPreferenceChange(ChatScrollMetricsKey.self) { metrics in
+                    follower.update(metrics, viewport: viewport.size.height)
+                }
+                .overlay(alignment: .bottom) {
+                    if !follower.isFollowing {
+                        jumpButton(proxy)
+                    }
+                }
             }
             .onAppear {
                 proxy.scrollTo(Self.bottom, anchor: .bottom)
             }
             .onChange(of: scrollKey) { _ in
-                withAnimation(.easeOut(duration: 0.2)) {
-                    proxy.scrollTo(Self.bottom, anchor: .bottom)
+                // A message the person just sent comes into view wherever they had scrolled to.
+                if case .user? = items.last?.content {
+                    follower.resume()
+                }
+                if follower.isFollowing {
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        proxy.scrollTo(Self.bottom, anchor: .bottom)
+                    }
+                } else {
+                    follower.hasUnseen = true
                 }
             }
         }
     }
 
+    private func jumpButton(_ proxy: ScrollViewProxy) -> some View {
+        Button {
+            follower.resume()
+            withAnimation(.easeOut(duration: 0.25)) {
+                proxy.scrollTo(Self.bottom, anchor: .bottom)
+            }
+        } label: {
+            Label(follower.hasUnseen ? "New messages" : "Latest", systemImage: "arrow.down")
+                .font(.callout.weight(.medium))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .floatingSurface(cornerRadius: 14)
+        }
+        .buttonStyle(.plain)
+        .padding(.bottom, 10)
+        .transition(.move(edge: .bottom).combined(with: .opacity))
+        .help("Scroll to the newest message and keep following")
+    }
+
     // MARK: - Helpers
 
+    @State private var follower = ChatScrollFollower()
+
     private static var bottom: String { "chat.bottom" }
+    private static var space: String { "chat.scroll" }
 
     /// Changes whenever the transcript grows, so it scrolls to the newest.
     private var scrollKey: ScrollKey {
@@ -75,6 +127,53 @@ public struct ChatTranscript<Footer: View>: View {
     }
 }
 
+/// Where the transcript's content sits in its scroll view.
+struct ChatScrollMetrics: Equatable {
+    /// The top of the content relative to the top of the visible area; negative once scrolled down.
+    var offset: CGFloat
+    var height: CGFloat
+}
+
+private struct ChatScrollMetricsKey: PreferenceKey {
+    static let defaultValue = ChatScrollMetrics(offset: 0, height: 0)
+
+    static func reduce(value: inout ChatScrollMetrics, nextValue: () -> ChatScrollMetrics) {
+        value = nextValue()
+    }
+}
+
+/// Whether the transcript keeps the newest message in view. It stops when the person scrolls up from the end and
+/// starts again when they scroll back to it. The content growing is not scrolling, so a long reply arriving does not
+/// stop it.
+struct ChatScrollFollower: Equatable {
+    /// How close to the end counts as being at it.
+    static let threshold: CGFloat = 48
+
+    private(set) var isFollowing = true
+    /// Whether something arrived while not following.
+    var hasUnseen = false
+    private var last: ChatScrollMetrics?
+
+    mutating func update(_ metrics: ChatScrollMetrics, viewport: CGFloat) {
+        defer { last = metrics }
+        guard let last, metrics.offset != last.offset else { return }
+        // Content shorter than the view is always at its end.
+        let distance = metrics.height + metrics.offset - viewport
+        let isAtEnd = metrics.height <= viewport || distance <= Self.threshold
+        if isAtEnd {
+            resume()
+        } else if metrics.offset > last.offset {
+            // Scrolled towards the top. Moving down, as following the end does, never stops following.
+            isFollowing = false
+        }
+    }
+
+    mutating func resume() {
+        isFollowing = true
+        hasUnseen = false
+    }
+}
+
 extension ChatTranscript where Footer == EmptyView {
     public init(items: [ChatTimelineItem], isWorking: Bool = false, showsToolActivity: Bool = true) {
         self.init(items: items, isWorking: isWorking, showsToolActivity: showsToolActivity) { EmptyView() }
@@ -83,6 +182,11 @@ extension ChatTranscript where Footer == EmptyView {
     /// `context`'s conversation, read-only.
     public init(context: AgentContext, showsToolActivity: Bool = true) {
         self.init(items: ChatTimelineItem.items(in: context), showsToolActivity: showsToolActivity)
+    }
+
+    /// A conversation's entries, read-only, such as a replay's at its position.
+    public init(entries: [ContextEntry], isWorking: Bool = false, showsToolActivity: Bool = true) {
+        self.init(items: ChatTimelineItem.items(in: entries), isWorking: isWorking, showsToolActivity: showsToolActivity)
     }
 }
 

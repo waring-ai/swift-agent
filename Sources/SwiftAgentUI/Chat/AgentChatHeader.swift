@@ -41,12 +41,25 @@ public struct AgentAvatar: View {
     }
 }
 
-/// An agent's avatar, name and status, with room for the host's own controls.
+/// An agent's avatar, name and status, with room for the host's own controls. Inside a floating panel it ends with
+/// the panel's close button.
 public struct AgentChatHeader<Accessory: View>: View {
     private let name: String
-    private let status: AgentChatSession.Status
+    private let activity: AgentActivity
     private let detail: String?
     private let accessory: Accessory
+
+    public init(
+        name: String,
+        activity: AgentActivity,
+        detail: String? = nil,
+        @ViewBuilder accessory: () -> Accessory
+    ) {
+        self.name = name
+        self.activity = activity
+        self.detail = detail
+        self.accessory = accessory()
+    }
 
     public init(
         name: String,
@@ -54,10 +67,7 @@ public struct AgentChatHeader<Accessory: View>: View {
         detail: String? = nil,
         @ViewBuilder accessory: () -> Accessory
     ) {
-        self.name = name
-        self.status = status
-        self.detail = detail
-        self.accessory = accessory()
+        self.init(name: name, activity: AgentActivity(status), detail: detail, accessory: accessory)
     }
 
     public var body: some View {
@@ -67,48 +77,34 @@ public struct AgentChatHeader<Accessory: View>: View {
                 Text(name)
                     .font(.headline)
                 HStack(spacing: 5) {
-                    Circle()
-                        .fill(statusColor)
-                        .frame(width: 6, height: 6)
-                    Text(statusText)
+                    AgentActivityDot(activity: activity, size: 6)
+                    Text(statusLine)
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    if let detail {
-                        Text("· \(detail)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
                 }
+                .lineLimit(1)
+                .help(activity.failure ?? "")
             }
             Spacer(minLength: 8)
             accessory
+            FloatingPanelCloseButton()
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
     }
 
-    private var statusText: String {
-        switch status {
-        case .idle: return "Ready"
-        case .working: return "Working…"
-        case .failed: return "Couldn't reply"
-        case .stopped: return "Stopped"
-        }
-    }
-
-    private var statusColor: Color {
-        switch status {
-        case .idle: return .green
-        case .working: return .blue
-        case .failed: return .red
-        case .stopped: return .secondary
-        }
+    private var statusLine: String {
+        [activity.title, detail].compactMap { $0 }.joined(separator: " · ")
     }
 }
 
 extension AgentChatHeader where Accessory == EmptyView {
     public init(name: String, status: AgentChatSession.Status = .idle, detail: String? = nil) {
         self.init(name: name, status: status, detail: detail) { EmptyView() }
+    }
+
+    public init(name: String, activity: AgentActivity, detail: String? = nil) {
+        self.init(name: name, activity: activity, detail: detail) { EmptyView() }
     }
 }
 

@@ -1,11 +1,11 @@
 # swift-agent
 
-A provider-neutral agent loop for Swift, and SwiftUI views for chatting with its agents and inspecting what they send.
+A provider-neutral agent loop for Swift, and SwiftUI views for chatting with its agents, presenting teams of them, and inspecting what they send.
 
 | Product | What it is |
 | --- | --- |
 | `SwiftAgent` | The agent loop, tools, skills, compaction and the context model (`AgentContext`, `ContextEntry`, `ContextWindow`). |
-| `SwiftAgentUI` | SwiftUI views for chatting with agents, and for inspecting an agent's context and requests. Depends on `SwiftAgent`; apps that don't import it don't build it. |
+| `SwiftAgentUI` | SwiftUI views for chatting with agents, presenting teams of them over your own canvas, and inspecting an agent's context and requests. Depends on `SwiftAgent`; apps that don't import it don't build it. |
 
 Both need macOS 13 or iOS 16.
 
@@ -37,7 +37,8 @@ AgentChatView(session: chat, suggestions: ["What changed this week?"])
 ```
 
 The view shows the agent's tool calls as they run, collapsed under one line between messages, and renders its
-Markdown and code blocks. While a turn runs, the send button stops it. A turn that fails or is stopped leaves the
+Markdown and code blocks. It keeps the newest message in view unless the person has scrolled up to read, and then offers
+a button back to it. While a turn runs, the send button stops it. A turn that fails or is stopped leaves the
 conversation as it was and keeps the prompt, with **Retry** and **Edit** under it. Earlier messages stay visible after
 compaction, with a marker where the agent sees a summary instead. `session.context` is the conversation to save or
 pass on; `reset(to:)` restores one. Pass `llm: inspector.recording(client)` to inspect the same agent live.
@@ -65,6 +66,55 @@ The pieces are public for hosts that build their own layout:
 | `AgentChatHeader` / `AgentAvatar` | An agent's avatar, name and status, with a slot for your own controls. |
 | `ChatAttachmentView` / `ChatAttachmentChip` | An image thumbnail, or a chip naming a file. |
 | `ChatTypingIndicator` | Dots for an agent that is working on a reply. |
+
+### Present agents over your own canvas
+
+Apps that run several agents tend to put something big in the middle, such as a graph, a document or a map, and
+float the agents over it. `FloatingPanelLayout` does the floating: a canvas that fills the space, panels over its
+leading and trailing edges and a bar along the bottom:
+
+```swift
+@StateObject private var replay = ConversationReplay()
+@State private var showsTeam = true
+@State private var selected: String?
+
+FloatingPanelLayout(
+    isShowingLeading: $showsTeam,
+    isShowingTrailing: Binding(get: { selected != nil }, set: { if !$0 { selected = nil } })
+) {
+    AgentTeamMap(agents: team, selection: $selected)   // or your own canvas
+} leading: {
+    AgentRoster(agents: team, selection: $selected)
+} trailing: {
+    if let agent = team.first(where: { $0.id == selected }) {
+        AgentConversationPanel(agent: agent, entries: replay.entries(for: agent.id),
+                               agents: team, selection: $selected)
+    }
+} bottom: {
+    ReplayBar(replay: replay)
+}
+```
+
+`team` is an `[AgentPresence]`: each agent's identity, what it is doing (`AgentActivity`) and a detail such as its
+model. Agents with a `parentID` are drawn under that agent. After each turn, call
+`replay.record(result.context, for: agent)`. Only entries it hasn't seen become new steps, so the replay follows every
+agent live. A person can pause it while the agents keep working, step back through what each one did, or play it
+forward, and every transcript shows its conversation as it was at that step.
+
+The canvas is never resized. It reads `floatingPanelInsets` from the environment to keep its content clear of the
+panels, as `AgentTeamMap` does. Panels stay alive while hidden, so a draft or a scroll position survives closing one.
+Each panel gets a `dismissFloatingPanel` action, and headers inside one, including `AgentChatView`'s, show a close
+button. In a narrow window the leading panel narrows first, and a cramped bar spans the width under the panels.
+
+| View or type | What it is |
+| --- | --- |
+| `FloatingPanelLayout` | A full-size canvas with floating leading and trailing panels and a bottom bar. |
+| `floatingSurface(cornerRadius:)` / `FloatingCaption` | The floating look (Liquid Glass on macOS 26 and iOS 26, a material before that), and a capsule label for a corner of the canvas. |
+| `AgentPresence` / `AgentActivity` | An agent, what it is doing, and the words and colours every agent view uses for it. |
+| `AgentRoster` | Agents in a list, indented under the agent they report to, with their status. |
+| `AgentTeamMap` | Agents as a tree on a canvas, showing who is working, kept clear of the panels. |
+| `AgentConversationPanel` | One agent's conversation to read, with its status and a menu to switch agent. |
+| `ConversationReplay` / `ReplayBar` | Every agent's steps in order, with a position to pause, scrub, step or play from, and the controls for it. |
 
 ### Inspect a context you already hold
 
@@ -125,7 +175,9 @@ against a scripted model (`ScriptedLLMClient`), so the conversations and request
 rounds, parallel reads, tool errors, skills, templated prompts, attachments, each compaction strategy, endpoint
 failures and several agents sharing one store. **Chat** shows one agent's conversation as a person sees it, and
 **Inspector** shows it in the inspector; **Replay** runs the scenario slowly into the live inspector. The **Chat
-playground** is an interactive `AgentChatView` over a pretend model, with the live inspector beside it on demand. **Export…** saves a conversation as JSON, and **Open Context…** (⌘O) opens an
+playground** is an interactive `AgentChatView` over a pretend model, with the live inspector beside it on demand.
+The **Team workspace** runs the coordinator scenario slowly in a `FloatingPanelLayout`, with the roster, the selected
+agent's conversation and the replay bar floating over a team map. **Export…** saves a conversation as JSON, and **Open Context…** (⌘O) opens an
 encoded `AgentContext` or an array of chat messages.
 
 To add a scenario, write it in the matching file under `Sources/SwiftAgentGallery/Scenarios` and list it in

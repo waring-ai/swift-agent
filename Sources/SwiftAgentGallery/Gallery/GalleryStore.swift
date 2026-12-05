@@ -19,6 +19,8 @@ final class GalleryStore: ObservableObject {
     @Published var openError: String?
     /// The interactive chat, kept so its conversation survives switching away and back.
     let playground = ChatPlayground()
+    /// The team of agents behind the floating panels page.
+    let workspace = TeamWorkspace()
 
     private var sessions: [String: ScenarioSession] = [:]
 

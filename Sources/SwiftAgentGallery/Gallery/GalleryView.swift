@@ -63,6 +63,8 @@ struct GalleryView: View {
             }
         case .playground:
             ChatPlaygroundView(playground: gallery.playground)
+        case .workspace:
+            TeamWorkspaceView(workspace: gallery.workspace)
         case .opened(let id):
             if let document = gallery.opened(id: id) {
                 OpenedContextView(document: document) {
