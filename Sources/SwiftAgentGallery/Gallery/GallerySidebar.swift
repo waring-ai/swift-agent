@@ -1,0 +1,73 @@
+//
+//  GallerySidebar.swift
+//  SwiftAgentGallery
+//
+
+import SwiftUI
+
+/// The scenarios grouped by category, filtered by `query`, and any opened files.
+struct GallerySidebar: View {
+    @ObservedObject var gallery: GalleryStore
+    @Binding var selection: GallerySelection?
+    let query: String
+
+    var body: some View {
+        List(selection: $selection) {
+            ForEach(MockScenario.Category.allCases, id: \.self) { category in
+                let scenarios = matching(in: category)
+                if !scenarios.isEmpty {
+                    Section(category.rawValue) {
+                        ForEach(scenarios) { scenario in
+                            ScenarioRow(scenario: scenario)
+                                .tag(GallerySelection.scenario(scenario.id))
+                        }
+                    }
+                }
+            }
+            if !gallery.opened.isEmpty {
+                Section("Opened") {
+                    ForEach(gallery.opened) { document in
+                        Label(document.name, systemImage: "doc.text")
+                            .lineLimit(1)
+                            .tag(GallerySelection.opened(document.id))
+                    }
+                }
+            }
+        }
+        .listStyle(.sidebar)
+    }
+
+    private func matching(in category: MockScenario.Category) -> [MockScenario] {
+        let scenarios = gallery.scenarios.filter { $0.category == category }
+        let trimmed = query.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return scenarios }
+        return scenarios.filter {
+            $0.title.localizedCaseInsensitiveContains(trimmed) || $0.summary.localizedCaseInsensitiveContains(trimmed)
+        }
+    }
+}
+
+/// A scenario's icon, title and size in the sidebar.
+struct ScenarioRow: View {
+    let scenario: MockScenario
+
+    var body: some View {
+        Label {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(scenario.title)
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        } icon: {
+            Image(systemName: scenario.systemImage)
+        }
+        .padding(.vertical, 2)
+    }
+
+    private var detail: String {
+        let turns = scenario.turnCount == 1 ? "1 turn" : "\(scenario.turnCount) turns"
+        let agents = scenario.agents.count
+        return agents > 1 ? "\(turns) · \(agents) agents" : turns
+    }
+}

@@ -64,6 +64,24 @@ Recording passes each request through unchanged. It keeps the request and its re
 | `InspectorJSONView` | Any `Encodable` value, such as the context, as pretty-printed JSON. |
 | `ContextBreakdownBar` | A `ContextBreakdown` as a proportional bar with a legend. |
 
+### Gallery
+
+`SwiftAgentGallery` is a macOS app for reviewing the inspector against mocked conversations:
+
+```sh
+swift run SwiftAgentGallery
+```
+
+Or open `Package.swift` in Xcode and run the `SwiftAgentGallery` scheme. Each scenario runs through the real `AgentLoop`
+against a scripted model (`ScriptedLLMClient`), so the conversations and requests it shows are the loop's own: tool
+rounds, parallel reads, tool errors, skills, templated prompts, attachments, each compaction strategy, endpoint
+failures and several agents sharing one store. **Snapshot** shows one agent's final conversation; **Replay** runs the
+scenario slowly into the live inspector. **Export…** saves a conversation as JSON, and **Open Context…** (⌘O) opens an
+encoded `AgentContext` or an array of chat messages.
+
+To add a scenario, write it in the matching file under `Sources/SwiftAgentGallery/Scenarios` and list it in
+`GalleryCatalogue`. `GalleryScenarioTests` fails if a script runs out of replies or a turn fails unexpectedly.
+
 ### Measuring
 
 Sizes are estimated tokens (UTF-8 bytes / 4) by default. Pick another unit, or your model's ratio, for a whole subtree:
