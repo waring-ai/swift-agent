@@ -14,7 +14,8 @@ extension View {
     /// view while `isPresented`. Apply it to the root of a window to centre it on the window.
     ///
     /// The composer takes focus when the chat shows. The header's close button, a click outside and Escape close it;
-    /// while the agent works, Escape stops the agent instead. Closing keeps the conversation and the draft.
+    /// while the agent works, Escape stops the agent instead. Closing keeps the conversation and the draft. With a
+    /// `workspace`, files the person drops or attaches are copied into it and tagged in the message by path.
     public func agentChatOverlay(
         isPresented: Binding<Bool>,
         session: AgentChatSession,
@@ -22,6 +23,7 @@ extension View {
         placeholder: String = "Message",
         suggestions: [String] = [],
         allowsAttachments: Bool = true,
+        workspace: (any ChatWorkspace)? = nil,
         width: CGFloat = 640,
         height: CGFloat = 560
     ) -> some View {
@@ -32,12 +34,13 @@ extension View {
             placeholder: placeholder,
             suggestions: suggestions,
             allowsAttachments: allowsAttachments,
+            workspace: workspace,
             size: CGSize(width: width, height: height)
         ))
     }
 }
 
-/// See `agentChatOverlay(isPresented:session:title:placeholder:suggestions:allowsAttachments:width:height:)`.
+/// See `agentChatOverlay(isPresented:session:title:placeholder:suggestions:allowsAttachments:workspace:width:height:)`.
 private struct AgentChatOverlay: ViewModifier {
     @Binding var isPresented: Bool
     @ObservedObject var session: AgentChatSession
@@ -45,6 +48,7 @@ private struct AgentChatOverlay: ViewModifier {
     let placeholder: String
     let suggestions: [String]
     let allowsAttachments: Bool
+    let workspace: (any ChatWorkspace)?
     let size: CGSize
 
     func body(content: Content) -> some View {
@@ -61,7 +65,8 @@ private struct AgentChatOverlay: ViewModifier {
                     title: title,
                     placeholder: placeholder,
                     suggestions: suggestions,
-                    allowsAttachments: allowsAttachments
+                    allowsAttachments: allowsAttachments,
+                    workspace: workspace
                 )
             }
     }

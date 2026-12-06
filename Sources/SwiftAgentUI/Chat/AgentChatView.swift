@@ -18,19 +18,24 @@ public struct AgentChatView: View {
     private let suggestions: [String]
     private let allowsAttachments: Bool
     private let showsToolActivity: Bool
+    private let workspace: (any ChatWorkspace)?
 
     @State private var draft = ""
     @State private var attachments: [ChatContentPart] = []
+    @State private var dropped: [ChatDrop.Item] = []
+    @State private var isDropTargeted = false
 
     /// `title` names the agent in the header, defaulting to the session's agent; with neither, there is no header.
-    /// `suggestions` are prompts offered, one tap to send, while the conversation is empty.
+    /// `suggestions` are prompts offered, one tap to send, while the conversation is empty. With a `workspace`, files the
+    /// person drops or attaches are copied into it and tagged in the message by path (see `ChatWorkspace`).
     public init(
         session: AgentChatSession,
         title: String? = nil,
         placeholder: String = "Message",
         suggestions: [String] = [],
         allowsAttachments: Bool = true,
-        showsToolActivity: Bool = true
+        showsToolActivity: Bool = true,
+        workspace: (any ChatWorkspace)? = nil
     ) {
         self.session = session
         self.title = title
@@ -38,6 +43,7 @@ public struct AgentChatView: View {
         self.suggestions = suggestions
         self.allowsAttachments = allowsAttachments
         self.showsToolActivity = showsToolActivity
+        self.workspace = workspace
     }
 
     public var body: some View {
@@ -60,15 +66,28 @@ public struct AgentChatView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .overlay {
+                if isDropTargeted {
+                    ChatDropHighlight()
+                }
+            }
+            // The whole conversation takes drops, since the composer's focused text field takes a dropped file as
+            // its path.
+            .onDrop(of: allowsAttachments ? ChatDrop.types : [], isTargeted: $isDropTargeted) { providers in
+                Task { dropped += await ChatDrop.items(from: providers) }
+                return true
+            }
             ChatComposer(
                 text: $draft,
                 attachments: $attachments,
                 isWorking: session.isWorking,
                 placeholder: placeholder,
                 allowsAttachments: allowsAttachments,
+                workspace: workspace,
                 onSend: send,
                 onStop: session.stop
             )
+            .attaching(droppedElsewhere: $dropped)
             .padding(12)
         }
     }
@@ -123,15 +142,43 @@ public struct AgentChatView: View {
     private var name: String? { title ?? session.agent?.name }
 
     private func send() {
-        guard session.send(draft, attachments: attachments) else { return }
+        let isSent = if workspace != nil {
+            session.send(ChatWorkspaceTags.prompt(text: draft, attachments: attachments))
+        } else {
+            session.send(draft, attachments: attachments)
+        }
+        guard isSent else { return }
         draft = ""
         attachments = []
     }
 
     private func edit() {
         guard let prompt = session.discardPendingPrompt() else { return }
-        draft = prompt.compactMap(\.text).joined(separator: "\n")
-        attachments = prompt.filter { $0.attachment != nil }
+        if workspace != nil {
+            (draft, attachments) = ChatWorkspaceTags.draft(from: prompt)
+        } else {
+            draft = prompt.compactMap(\.text).joined(separator: "\n")
+            attachments = prompt.filter { $0.attachment != nil }
+        }
+    }
+}
+
+/// Over the conversation while files are dragged onto it.
+private struct ChatDropHighlight: View {
+    var body: some View {
+        RoundedRectangle(cornerRadius: 14, style: .continuous)
+            .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
+            .background(
+                Color.accentColor.opacity(0.08),
+                in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+            )
+            .overlay {
+                Label("Drop to attach", systemImage: "paperclip")
+                    .font(.headline)
+                    .foregroundStyle(Color.accentColor)
+            }
+            .padding(8)
+            .allowsHitTesting(false)
     }
 }
 
