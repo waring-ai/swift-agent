@@ -2,8 +2,13 @@ import Foundation
 
 /// A read-only view captured for one round. The entries come from the conversation
 /// supplied to the loop, so neither tool accepts an agent or conversation selector.
-struct ContextHistoryTools {
+public struct ContextHistoryTools {
     let entries: ArraySlice<ContextEntry>
+
+    /// Creates a reader over the supplied snapshot, retaining its entry numbers.
+    public init(entries: ArraySlice<ContextEntry>) {
+        self.entries = entries
+    }
 
     private static let search = "search_context_history"
     private static let read = "read_context_history"
@@ -44,7 +49,7 @@ struct ContextHistoryTools {
                   before >= entries.startIndex, before <= entries.endIndex else {
                 return "ERROR: Invalid before entry number."
             }
-            return matches(query, before: before)
+            return excerpts(query: query, before: before)
         }
 
         guard case .int(let index) = fields["entry"], entries.indices.contains(index) else {
@@ -60,15 +65,35 @@ struct ContextHistoryTools {
         return String(text[start..<end]) + continuation
     }
 
-    private func matches(_ query: String, before: Int) -> String {
+    /// Reads a bounded page using Unicode scalar offsets, including inside large grapheme clusters.
+    public func read(entry: Int, offset: Int = 0) -> String {
+        guard entries.indices.contains(entry) else { return "ERROR: Unknown entry number." }
+        let text = transcript(entries[entry].message).unicodeScalars
+        guard offset >= 0, let start = text.index(text.startIndex, offsetBy: offset, limitedBy: text.endIndex) else {
+            return "ERROR: Invalid scalar offset."
+        }
+        let page = text[start...].prefix(4000)
+        let continuation = page.endIndex == text.endIndex ? "" : "\n[Continue with offset \(offset + 4000)]"
+        return String(page) + continuation
+    }
+
+    /// Lists up to eight numbered excerpts newest first. A literal query restricts the results to matching entries.
+    public func excerpts(query: String? = nil, before: Int? = nil) -> String {
+        let before = before ?? entries.endIndex
+        guard before >= entries.startIndex, before <= entries.endIndex else { return "ERROR: Invalid before entry number." }
         var results: [String] = []
         for index in entries[..<before].indices.reversed() {
             let message = entries[index].message
             let text = transcript(message)
-            guard let match = text.range(of: query, options: [.literal, .caseInsensitive]) else { continue }
-            let start = text.index(match.lowerBound, offsetBy: -64, limitedBy: text.startIndex) ?? text.startIndex
-            let excerpt = text[start...].prefix(240)
-            results.append("[\(index)] \(message.role)\n\(excerpt)")
+            let scalars = text.unicodeScalars
+            var start = scalars.startIndex
+            if let query {
+                guard let match = text.range(of: query, options: [.literal, .caseInsensitive]) else { continue }
+                start = scalars.index(match.lowerBound, offsetBy: -64, limitedBy: scalars.startIndex) ?? start
+            }
+            let excerpt = String(scalars[start...].prefix(240))
+            let role = String(message.role.unicodeScalars.prefix(32))
+            results.append("[\(index)] \(role)\n\(excerpt)")
             if results.count == 8 { break }
         }
         return results.isEmpty ? "No matching entries." : results.joined(separator: "\n\n")
