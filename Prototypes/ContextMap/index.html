@@ -1,0 +1,323 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Context map</title>
+<meta name="claude:search" content="An interactive map of an AI agent's context window: every prompt section, tool definition, message and tool result is embedded and projected onto a plane, so related content clusters into labelled regions. Scrub through the agent's requests to watch compaction fold and mask content, and read findings such as instructions lost in compaction, masked results the agent needed, duplicates and unused tools. Like an embedding projector or semantic atlas for LLM context.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@500;600;700&family=Inter:wght@400;500;600&display=swap">
+<style>
+:root{color-scheme:light dark;
+--page:light-dark(#d5dbe0,#16191c);--panel:light-dark(#e3e7ea,#1d2125);--map:light-dark(#ffffff,#0f1113);--ink:light-dark(#0b0c0d,#eef1f3);--ink2:light-dark(#4a535b,#9aa4ad);--line:light-dark(#b9c1c8,#30363c);--hair:light-dark(#c9d0d6,#272c31);
+--accent:light-dark(#e8251a,#ff4a3d);--s1:light-dark(#257de0,#338ced);--s2:light-dark(#f47230,#e76624);--s3:light-dark(#00b894,#00a888);
+--muted:light-dark(#c3c9ce,#3a4148);--crit:#dc3c3d;--serious:#f18a59;--warn:#fbb315;--info:light-dark(#6b757e,#8a949d);
+--rel0:light-dark(#e6eef8,#1b2633);--rel1:light-dark(#0e3d7e,#9dc8f7);
+--mono:ui-monospace,"SF Mono",Menlo,Consolas,monospace;--sans:Inter,system-ui,-apple-system,"Segoe UI",sans-serif;--head:"Inter Tight",Inter,system-ui,sans-serif}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+[hidden]{display:none!important}
+html,body{margin:0}
+body{background:var(--page);color:var(--ink);font:16px/1.55 var(--sans);overflow-x:clip}
+h1,h2,h3{font-family:var(--head);font-weight:600;line-height:1.05;margin:0}
+button,select,input,textarea{font:inherit;color:inherit}
+button{cursor:pointer}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+pre,.scroll{overflow-x:auto}code{overflow-wrap:anywhere;font-family:var(--mono);font-size:.9em}
+.bar{display:flex;flex-wrap:wrap;align-items:center;gap:10px 20px;padding:12px max(16px,2vw);border-bottom:1px solid var(--line)}
+.bar h1{font-size:clamp(24px,2.6vw,32px);letter-spacing:-.01em}
+.bar .src{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.stats{display:flex;gap:18px;flex-wrap:wrap;margin-left:auto;font-size:14px;color:var(--ink2)}
+.stats b{display:block;font:600 20px/1.1 var(--head);color:var(--ink)}
+.btn{min-height:40px;padding:8px 14px;border-radius:8px;border:1px solid var(--line);background:var(--map);font-size:15px;font-weight:500}
+.btn:hover{border-color:var(--ink2)}
+.btn.primary{background:var(--ink);color:var(--map);border-color:var(--ink)}
+.btn.small{min-height:34px;padding:5px 10px;font-size:14px}
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:8px;overflow:hidden;background:var(--map)}
+.seg button{border:0;background:none;min-height:38px;padding:6px 12px;font-size:14px;font-weight:500;color:var(--ink2)}
+.seg button[aria-pressed=true]{background:var(--ink);color:var(--map)}
+.screen{display:grid;grid-template-rows:auto minmax(0,1fr);height:100svh;min-height:560px}
+.app{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(330px,1fr);min-height:0}
+.mapcol{display:grid;grid-template-rows:auto minmax(0,1fr) auto auto;border-right:1px solid var(--line);min-height:0}
+.tools{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;padding:10px max(16px,1.4vw)}
+.focus{display:flex;align-items:center;gap:6px;flex:1 1 240px;background:var(--map);border:1px solid var(--line);border-radius:8px;padding:0 6px 0 12px}
+.focus input{flex:1;border:0;background:none;min-height:38px;font-size:16px;outline:none}
+.focus:focus-within{outline:2px solid var(--accent);outline-offset:1px}
+.mapwrap{position:relative;background:var(--map);margin:0 max(16px,1.4vw);border-radius:10px;overflow:hidden;min-height:240px;touch-action:none}
+#map{position:absolute;inset:0;width:100%;height:100%;display:block;cursor:grab}
+#map.dragging{cursor:grabbing}
+.tip{position:absolute;pointer-events:none;max-width:320px;background:var(--ink);color:var(--map);border-radius:8px;padding:8px 10px;font-size:13px;line-height:1.4;z-index:3;box-shadow:0 4px 18px rgb(0 0 0/.25)}
+.tip b{font:600 14px/1.3 var(--head)}
+.tip .meta{opacity:.75;margin:2px 0 4px}
+.tip .txt{font-family:var(--mono);font-size:12px;white-space:pre-wrap;opacity:.9;max-height:7.5em;overflow:hidden}
+.key{display:flex;flex-wrap:wrap;gap:4px 22px;font-size:13px;color:var(--ink2);padding:10px max(16px,1.4vw) 0}
+.showmenu{position:relative}
+.showmenu summary{list-style:none;display:inline-flex;align-items:center;gap:6px;cursor:pointer}
+.showmenu summary::-webkit-details-marker{display:none}
+.showmenu summary::after{content:"";width:7px;height:7px;border-right:1.5px solid currentColor;border-bottom:1.5px solid currentColor;transform:translateY(-2px) rotate(45deg);margin-left:2px}
+.showmenu .menu{position:absolute;right:0;top:calc(100% + 6px);z-index:10;background:var(--map);border:1px solid var(--line);border-radius:8px;padding:4px 14px;min-width:230px;box-shadow:0 6px 20px rgb(0 0 0/.18)}
+.menu .chk{display:flex;align-items:center;gap:10px;min-height:42px;font-size:15px}
+.menu input{width:18px;height:18px;accent-color:var(--ink)}
+.key div{display:flex;flex-wrap:wrap;align-items:center;gap:2px 10px}
+.key b{font-weight:600;color:var(--ink);margin-right:2px}
+.key span{display:inline-flex;align-items:center;gap:5px}
+.key svg{flex:none}
+.ramp{display:inline-block;width:64px;height:10px;border-radius:2px;margin:0 2px}
+.ramp.rel{background:linear-gradient(90deg,var(--rel0),var(--s1),var(--rel1))}
+.ramp.age{background:linear-gradient(90deg,var(--muted),var(--ink))}
+.zoom{position:absolute;right:10px;bottom:10px;display:flex;flex-direction:column;gap:6px;z-index:2}
+.zoom button{width:40px;height:40px;border-radius:8px;border:1px solid var(--line);background:var(--map);font-size:18px;line-height:1}
+.overlay{position:absolute;inset:0;display:grid;place-items:center;z-index:4;pointer-events:none}
+.overlay[hidden]{display:none}
+.overlay.top{place-items:start center;padding-top:12px}
+.overlay div{background:var(--map);border:1px solid var(--line);border-radius:10px;padding:12px 16px;font-size:15px;max-width:80%;text-align:center;font-variant-numeric:tabular-nums;box-shadow:0 2px 10px rgb(0 0 0/.08)}
+.timeline{padding:10px max(16px,1.4vw) 12px;display:grid;grid-template-columns:auto minmax(0,1fr);gap:4px 12px;align-items:center}
+.timeline .play{width:44px;height:44px;border-radius:50%;border:1px solid var(--line);background:var(--map);display:grid;place-items:center}
+.timeline svg{width:100%;height:64px;display:block;cursor:pointer}
+.timeline .cap{grid-column:2;display:flex;justify-content:space-between;gap:12px;font-size:13px;color:var(--ink2)}
+.side{display:grid;grid-template-rows:auto minmax(0,1fr);min-height:0;background:var(--panel)}
+.tabs{display:flex;gap:4px;padding:10px 14px 0;border-bottom:1px solid var(--line);overflow-x:auto}
+.tabs button{border:0;background:none;padding:10px 12px;min-height:44px;font:600 15px var(--head);color:var(--ink2);border-bottom:3px solid transparent;white-space:nowrap}
+.tabs button[aria-selected=true]{color:var(--ink);border-bottom-color:var(--accent)}
+.tabs .count{display:inline-block;min-width:22px;padding:0 6px;margin-left:6px;border-radius:11px;background:var(--accent);color:#fff;font:600 12px/20px var(--sans);text-align:center}
+.panel{overflow-y:auto;padding:14px 16px 24px}
+.panel[hidden]{display:none}
+.lead{font-size:14px;color:var(--ink2);margin:0 0 12px}
+.finding{background:var(--map);border:1px solid var(--hair);border-left:4px solid var(--sev);border-radius:8px;padding:12px 14px;margin:0 0 10px}
+.finding.on{border-color:var(--ink);border-left-color:var(--sev);box-shadow:0 0 0 1px var(--ink)}
+.finding .head{display:block;width:100%;text-align:left;border:0;background:none;padding:0;min-height:44px}
+.finding .top{display:flex;align-items:baseline;gap:8px;justify-content:space-between}
+.finding .h{font:600 17px/1.2 var(--head)}
+.finding .tok{font:600 16px var(--head);white-space:nowrap}
+.finding .tok small{font:400 12px var(--sans);color:var(--ink2)}
+.sev{display:inline-flex;align-items:center;gap:5px;font-size:12px;font-weight:600;color:var(--ink2);margin-bottom:4px}
+.sev i{width:10px;height:10px;border-radius:50%;background:var(--sev);display:inline-block}
+.finding blockquote{margin:6px 0;padding:6px 10px;background:var(--panel);border-radius:6px;font-family:var(--mono);font-size:13px;line-height:1.45;overflow-wrap:anywhere}
+.finding p{margin:6px 0 0;font-size:14px;line-height:1.5}
+.finding .act{color:var(--ink2)}
+.finding .row{display:flex;gap:8px;flex-wrap:wrap;align-items:flex-start;margin-top:10px}
+.finding details.members{flex:1 1 100%}
+.answer{margin-top:8px;padding:8px 10px;border-radius:6px;background:var(--panel);font-size:14px;white-space:pre-wrap}
+.answer.wait{color:var(--ink2)}
+.answer.bad{box-shadow:inset 3px 0 0 var(--crit)}
+.regionrow{border-top:1px solid var(--hair);padding:4px 0 2px}
+.region{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 10px;align-items:center;padding:8px 10px;margin:0 -10px;border-radius:8px;cursor:pointer;border:0;background:none;width:calc(100% + 20px);text-align:left}
+.near{display:inline-block;font:500 12px var(--sans);color:var(--ink2);border:1px solid var(--line);border-radius:10px;padding:0 6px;margin-left:4px;vertical-align:2px}
+.region:hover,.region[aria-pressed=true]{background:var(--map)}
+.region .name{font:600 15px/1.25 var(--head)}
+.region .words{grid-column:1/-1;font-size:13px;color:var(--ink2)}
+.region .fig{font:600 15px var(--head)}
+.track{grid-column:1/-1;display:flex;height:10px;gap:2px;margin-top:2px}
+.track span{display:block;height:100%;border-radius:2px}
+.track .sent{background:var(--s1)}.track .masked{background:color-mix(in srgb,var(--s1) 40%,var(--map))}.track .folded{background:none;outline:1.5px solid var(--muted);outline-offset:-1.5px}
+.keys{display:flex;flex-wrap:wrap;gap:4px 14px;font-size:13px;color:var(--ink2);margin:0 0 10px}
+.keys span{display:inline-flex;align-items:center;gap:6px}
+.keys i{width:14px;height:8px;border-radius:2px;display:inline-block}
+details.members{grid-column:1/-1;margin-top:4px}
+details.members summary{font-size:13px;color:var(--ink2);cursor:pointer;min-height:28px}
+.list{list-style:none;margin:4px 0 0;padding:0}
+.list li{border-top:1px solid var(--hair)}
+.list button{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px;width:100%;text-align:left;padding:7px 2px;border:0;background:none;font-size:14px}
+.list button:hover{background:var(--map)}
+.list .t{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.list .n{color:var(--ink2);font-variant-numeric:tabular-nums;white-space:nowrap}
+.list small{color:var(--ink2);font-size:13px}
+.chunk h3.sub{font-size:17px;margin:4px 0 2px}
+.qa{border-top:1px solid var(--hair);padding:10px 0}
+.qa .q{font-weight:600;margin:0 0 6px}
+.qa .note{margin:6px 0 0}
+.chunk h2{font-size:22px;margin-bottom:4px}
+.facts{display:grid;grid-template-columns:repeat(auto-fill,minmax(110px,1fr));gap:8px;margin:10px 0}
+.facts div{background:var(--map);border-radius:8px;padding:8px 10px;font-size:12px;color:var(--ink2)}
+.facts b{display:block;font:600 16px var(--head);color:var(--ink);overflow-wrap:anywhere}
+.text{background:var(--map);border-radius:8px;padding:10px 12px;font-family:var(--mono);font-size:12.5px;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere;max-height:320px;overflow-y:auto;margin:0}
+.empty{color:var(--ink2);font-size:15px;padding:18px 4px}
+.ask textarea{width:100%;min-height:96px;border:1px solid var(--line);border-radius:8px;background:var(--map);padding:10px 12px;font-size:16px;resize:vertical}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0}
+.chips button{border:1px solid var(--line);background:var(--map);border-radius:16px;padding:6px 12px;font-size:13px;min-height:34px}
+.cite{border:0;background:var(--ink);color:var(--map);border-radius:4px;padding:0 5px;font:600 12px/18px var(--sans);margin:0 1px}
+.band{padding-block:clamp(28px,4vw,56px);padding-left:max(5vw,16px);padding-right:max(5vw,16px);border-top:1px solid var(--line)}
+.band>*{max-width:1240px;margin-inline:auto}
+.band h2{font-size:clamp(26px,3vw,40px);margin-bottom:10px}
+.band .intro{max-width:70ch;color:var(--ink2);margin:0 auto 22px 0}
+.steps{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px}
+.step{background:var(--panel);border-radius:10px;padding:16px}
+.step h3{font-size:19px;margin-bottom:6px}
+.step p{margin:0;font-size:15px}
+.step .fig{font:600 30px/1 var(--head);margin:4px 0 10px}
+.mix{display:grid;gap:6px;margin-top:10px;font-size:14px}
+.mix input{width:100%;accent-color:var(--ink)}
+.two{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:24px;align-items:start}
+.two ul{margin:0;padding-left:20px}.two li{margin-bottom:10px}
+.codehead{display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;font-size:14px;color:var(--ink2)}
+pre.code{background:var(--ink);color:var(--map);border-radius:10px;padding:14px 16px;font:13px/1.55 var(--mono);margin:0}
+.modal{position:fixed;inset:0;background:rgb(0 0 0/.45);display:grid;place-items:center;z-index:20;padding:16px}
+.modal[hidden]{display:none}
+.sheet{background:var(--panel);border-radius:12px;max-width:640px;width:100%;max-height:90svh;overflow:auto;padding:20px}
+.sheet h2{font-size:26px;margin-bottom:6px}
+.drop{border:2px dashed var(--line);border-radius:10px;padding:18px;text-align:center;margin:12px 0;background:var(--map)}
+.drop.over{border-color:var(--accent)}
+.sheet textarea{width:100%;min-height:140px;border:1px solid var(--line);border-radius:8px;background:var(--map);padding:10px;font:13px/1.45 var(--mono)}
+.err{color:var(--crit);font-size:14px;margin:8px 0 0}
+.formats{font-size:14px;color:var(--ink2);padding-left:18px;margin:8px 0}
+.note{font-size:13px;color:var(--ink2)}
+#ctx-note{flex:1 1 100%;margin:0;order:9}
+@media(max-width:1000px){.screen{display:block;height:auto;min-height:0}.app{grid-template-columns:1fr}.mapcol{border-right:0}.mapwrap{height:62svh}.side{border-top:1px solid var(--line);min-height:560px}.panel{max-height:none}.two{grid-template-columns:1fr}}
+@media(max-width:600px){.stats{margin-left:0;gap:12px}.stats b{font-size:17px}.mapwrap{height:56svh}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+</style>
+</head>
+<body>
+<div class="screen">
+<header class="bar">
+  <h1>Context map</h1>
+  <div class="src">
+    <select id="source" class="btn" aria-label="Context to map">
+      <option value="sample">Sample: Repo agent</option>
+    </select>
+    <button id="load" class="btn">Load a context…</button>
+  </div>
+  <div class="stats" id="stats"></div>
+  <p class="note" id="ctx-note"></p>
+</header>
+
+<main class="app">
+  <section class="mapcol" aria-label="Map of the context">
+    <div class="tools">
+      <div class="seg" role="group" aria-label="Colour by">
+        <button id="mode-kind" aria-pressed="true">What it is</button>
+        <button id="mode-rel" aria-pressed="false">Relevance</button>
+        <button id="mode-age" aria-pressed="false">Age</button>
+      </div>
+      <form class="focus" id="focus-form" role="search">
+        <input id="focus" type="search" placeholder="Focus on… (e.g. public API changes)" aria-label="Focus the map on a question or topic" autocomplete="off">
+        <button class="btn small" id="focus-clear" type="button" hidden>Current turn</button>
+      </form>
+      <details class="showmenu" id="showmenu">
+        <summary class="btn">Show</summary>
+        <div class="menu" role="group" aria-label="Show on the map">
+          <label class="chk"><input type="checkbox" id="opt-path" checked> Conversation path</label>
+          <label class="chk"><input type="checkbox" id="opt-labels" checked> Region names</label>
+          <label class="chk"><input type="checkbox" id="opt-folded" checked> Folded chunks</label>
+        </div>
+      </details>
+    </div>
+    <div class="mapwrap" id="mapwrap">
+      <canvas id="map" aria-label="Scatter map of context chunks. Use the Regions tab for the same data as a list." role="img"></canvas>
+      <div class="tip" id="tip" hidden></div>
+      <div class="zoom"><button id="zin" aria-label="Zoom in">+</button><button id="zout" aria-label="Zoom out">−</button><button id="zfit" aria-label="Fit the map">⤢</button></div>
+      <div class="overlay" id="overlay"><div>Reading the sample context…</div></div>
+    </div>
+    <div class="key" id="key-rows" aria-label="Key to the map"></div>
+    <div class="timeline">
+      <button class="play" id="play" aria-label="Play through the requests">
+        <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path id="play-icon" d="M4 2.5v11l9-5.5z" fill="currentColor"/></svg>
+      </button>
+      <svg id="tl" role="slider" tabindex="0" aria-label="Request shown on the map" aria-valuemin="0"></svg>
+      <div class="cap"><span id="tl-left"></span><span id="tl-right"></span></div>
+    </div>
+  </section>
+
+  <aside class="side" aria-label="Analysis">
+    <div class="tabs" role="tablist">
+      <button role="tab" id="tab-findings" aria-selected="true" aria-controls="panel-findings">Findings<span class="count" id="count">…</span></button>
+      <button role="tab" id="tab-regions" aria-selected="false" aria-controls="panel-regions">Regions</button>
+      <button role="tab" id="tab-chunk" aria-selected="false" aria-controls="panel-chunk">Chunk</button>
+      <button role="tab" id="tab-ask" aria-selected="false" aria-controls="panel-ask" hidden>Ask</button>
+    </div>
+    <div class="panel" id="panel-findings" role="tabpanel">
+      <p class="lead" id="findings-lead">Findings appear once the context is embedded.</p>
+      <div id="findings"></div>
+    </div>
+    <div class="panel" id="panel-regions" role="tabpanel" hidden>
+      <p class="lead">Regions are groups of chunks the map places together. Bars show the tokens each one puts in the request picked on the timeline. <span id="regions-total"></span></p>
+      <div class="keys"><span><i style="background:var(--s1)"></i>Sent in full</span><span><i style="background:color-mix(in srgb,var(--s1) 40%,var(--map))"></i>Sent masked</span><span><i style="outline:1.5px solid var(--muted);outline-offset:-1.5px"></i>Folded away</span></div>
+      <div class="row" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px"><button class="btn small" id="name-regions" hidden>Name regions with Claude</button><span class="note" id="name-note"></span></div>
+      <div id="regions"></div>
+    </div>
+    <div class="panel chunk" id="panel-chunk" role="tabpanel" hidden>
+      <div id="chunk"><p class="empty">Select a point on the map, or a chunk in a list, to read it here with its nearest neighbours.</p></div>
+    </div>
+    <div class="panel ask" id="panel-ask" role="tabpanel" hidden>
+      <p class="lead">Ask Claude about this context. The question is embedded like a chunk, and the closest chunks, with the current turn, go to Claude as the evidence; its answer cites them.</p>
+      <form id="ask-form">
+        <textarea id="ask-q" aria-label="Question about the context" placeholder="What did the person ask for that the agent may have forgotten?"></textarea>
+        <div class="chips" id="ask-chips"></div>
+        <button class="btn primary" id="ask-go" type="submit">Ask</button>
+      </form>
+      <div id="ask-out"></div>
+    </div>
+  </aside>
+</main>
+</div>
+
+<section class="band" id="how">
+  <h2>How the map is made</h2>
+  <p class="intro">Everything runs in this page. No text leaves it unless you choose to ask Claude something about it.</p>
+  <div class="steps">
+    <div class="step"><h3>Chunk</h3><div class="fig" id="how-chunks">…</div><p>Each prompt section, tool definition, message and tool call, with long ones cut at about 110 tokens. Every chunk keeps its turn, its round, and for each request whether it was sent in full, masked, or folded into a summary.</p></div>
+    <div class="step"><h3>Embed</h3><div class="fig">768 dimensions</div><p>Meaning from potion-base-8M (MIT licence), a static embedding model that averages WordPiece token vectors; wording from TF-IDF over words and character trigrams, so identifiers and file names count too.</p>
+      <div class="mix"><label for="mix">Mix: <span id="mix-label">60% meaning, 40% wording</span></label><input id="mix" type="range" min="0" max="100" step="5" value="60"><button class="btn small" id="mix-apply" type="button">Redraw the map</button></div></div>
+    <div class="step"><h3>Project</h3><div class="fig" id="how-proj">UMAP</div><p>UMAP places chunks so that near neighbours in 768 dimensions stay near on the page; distances between far-apart regions mean little. Regions are k-means groups of the placed points, named by their most distinctive words.</p></div>
+    <div class="step"><h3>Analyse</h3><div class="fig" id="how-find">…</div><p>Relevance is the mean of a chunk's three best similarities to the current turn. Findings combine it with what the requests sent: instructions no longer in the window, masked results the work needs, copies, unused tools, prompt order.</p></div>
+  </div>
+</section>
+
+<section class="band" id="swift">
+  <h2>Where it fits in swift-agent</h2>
+  <div class="two">
+    <div>
+      <p class="intro">The context model already has what the map needs: sections with kinds and stability, entries with turns, rounds and folded state, and each request's window. An embedder is the one new dependency, and it can stay behind a protocol.</p>
+      <ul>
+        <li><b>A Map tab in AgentInspector.</b> The same plot in SwiftUI Canvas over <code>AgentContext</code> and the recorded windows, beside ContextOverview.</li>
+        <li><b>A check after compaction.</b> Embed the person's instructions from the turns a summary folds, and warn, or re-summarize, when nothing active is close to one.</li>
+        <li><b>Masking that knows what is in use.</b> Exempt a tool result while it stays close to the current turn, so the agent does not read a file twice.</li>
+        <li><b>Tools offered per turn.</b> <code>availableTools()</code> is asked every round; a provider can rank definitions against the turn and leave out the furthest.</li>
+      </ul>
+    </div>
+    <div>
+      <div class="codehead"><span>A sketch of the API</span><button class="btn small" id="copy-code" type="button">Copy</button></div>
+      <pre class="code" id="code">/// Turns text into vectors. Hosts bring their own:
+/// a bundled static model, or their provider's API.
+public protocol ContextEmbedder: Sendable {
+    func embed(_ texts: [String]) async throws -&gt; [[Float]]
+}
+
+// Chunks come from what the inspector already records:
+// each request's tools, its AgentContext and ContextWindow.
+let exchanges = store.exchanges(forAgent: agentID)
+let map = try await ContextMap(exchanges: exchanges, embedder: embedder)
+
+map.relevance(to: .currentTurn)   // [ContextChunk.ID: Float]
+map.findings                      // [ContextFinding]
+
+AgentInspector(context: context, exchanges: exchanges)
+    .contextMap(map)              // adds a Map tab</pre>
+    </div>
+  </div>
+</section>
+
+<div class="modal" id="modal" hidden role="dialog" aria-modal="true" aria-labelledby="modal-title">
+  <div class="sheet">
+    <h2 id="modal-title">Load a context</h2>
+    <p class="note">The file is read in this page and never uploaded.</p>
+    <ul class="formats">
+      <li>swift-agent: an encoded <code>AgentContext</code>, such as the Gallery's Export…</li>
+      <li>OpenAI-style chat requests or message arrays, with tools</li>
+      <li>Anthropic Messages requests: system, messages and tools</li>
+      <li>Claude Code session transcripts (.jsonl)</li>
+      <li>Anything else, as plain text</li>
+    </ul>
+    <div class="drop" id="drop">Drop a file here, or <label class="btn small" style="display:inline-flex;align-items:center" for="file">choose one</label><input type="file" id="file" accept=".json,.jsonl,.txt,.md,application/json,text/plain" hidden><div class="note" id="drop-name"></div></div>
+    <label for="paste" class="note">Or paste it:</label>
+    <textarea id="paste" spellcheck="false"></textarea>
+    <p class="err" id="load-err" hidden></p>
+    <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px"><button class="btn" id="cancel" type="button">Cancel</button><button class="btn primary" id="map-it" type="button">Map it</button></div>
+  </div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/umap-js@1.4.0/lib/umap-js.min.js"></script>
+<script type="module" src="js/app.js"></script>
+</body>
+</html>

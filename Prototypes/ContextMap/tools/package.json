@@ -1,0 +1,14 @@
+{
+  "name": "context-map-tools",
+  "private": true,
+  "description": "Builds the context map's sample data, embedding model files and precomputed layout.",
+  "type": "module",
+  "scripts": {
+    "model": "node build-model.mjs",
+    "sample": "node make-sample.mjs",
+    "layout": "node precompute.mjs"
+  },
+  "dependencies": {
+    "umap-js": "1.4.0"
+  }
+}

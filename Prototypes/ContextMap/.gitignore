@@ -1,0 +1,6 @@
+# Built by tools/build-model.mjs from the counterparts-model-potion npm package.
+model/potion-base-8M.int8.base64.txt
+model/vocab.txt
+tools/node_modules/
+tools/package/
+tools/*.tgz
