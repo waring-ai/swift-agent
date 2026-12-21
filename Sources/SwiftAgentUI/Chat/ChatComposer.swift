@@ -14,8 +14,8 @@ import UniformTypeIdentifiers
 /// `onSend` and clears them.
 ///
 /// While `allowsAttachments`, files and images can be attached with the paperclip or dropped on the composer. With a
-/// `workspace`, each is copied into it and attached as a part that refers to its path there (see `ChatWorkspace`);
-/// without one, each is attached with its bytes.
+/// `workspace`, folders can be attached too, and each is handed to the workspace and attached as a part that refers
+/// to its path there (see `ChatWorkspace`); without one, each file is attached with its bytes.
 public struct ChatComposer: View {
     /// The largest file the attach button reads.
     public static let maxAttachmentBytes = 20 * 1_024 * 1_024
@@ -99,7 +99,11 @@ public struct ChatComposer: View {
             Task { await add(ChatDrop.items(from: providers)) }
             return true
         }
-        .fileImporter(isPresented: $isImporting, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
+        .fileImporter(
+            isPresented: $isImporting,
+            allowedContentTypes: Self.importableTypes(hasWorkspace: workspace != nil),
+            allowsMultipleSelection: true
+        ) { result in
             if case .success(let urls) = result {
                 Task { await add(urls.map { ChatDrop.Item(url: $0, isTemporary: false) }) }
             }
@@ -219,6 +223,12 @@ public struct ChatComposer: View {
     private func send() {
         guard canSend, !isWorking else { return }
         onSend()
+    }
+
+    /// What the attach button lets the person choose: folders too when there is a workspace, which takes them by
+    /// path, but only files without one, since a folder has no bytes to attach.
+    static func importableTypes(hasWorkspace: Bool) -> [UTType] {
+        hasWorkspace ? [.item, .folder] : [.item]
     }
 
     /// The file at `url` as an image or file part carrying its bytes; nil when it can't be read or is too large.

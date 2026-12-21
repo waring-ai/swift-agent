@@ -1,5 +1,6 @@
 import SwiftAgent
 @testable import SwiftAgentUI
+import UniformTypeIdentifiers
 import XCTest
 
 final class ChatTimelineTests: XCTestCase {
@@ -220,5 +221,12 @@ private final class SessionHolder {
     func record(running: [ChatToolStep]?, finished: [ChatToolStep]?) {
         self.running = running
         self.finished = finished
+    }
+}
+
+final class ChatComposerImportTests: XCTestCase {
+    func testFoldersCanBeChosenOnlyWithAWorkspace() {
+        XCTAssertEqual(ChatComposer.importableTypes(hasWorkspace: true), [.item, .folder])
+        XCTAssertEqual(ChatComposer.importableTypes(hasWorkspace: false), [.item])
     }
 }

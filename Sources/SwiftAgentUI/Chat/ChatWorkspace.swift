@@ -20,6 +20,9 @@ import UniformTypeIdentifiers
 public protocol ChatWorkspace: Sendable {
     /// Copies the file at `url` into the workspace and returns its path there: relative to the workspace and
     /// without whitespace, since a tag ends at the first space.
+    ///
+    /// `url` may be a folder, attached with the paperclip or dropped. The workspace decides whether to copy it or
+    /// keep a reference to it where it is, and returns the path the agent should know it by.
     func importFile(at url: URL) async throws -> String
 }
 
