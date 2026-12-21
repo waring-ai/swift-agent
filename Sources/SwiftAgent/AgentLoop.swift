@@ -297,7 +297,12 @@ public enum AgentLoop {
                 for (call, outcome) in zip(calls, outcomes) {
                     traces.append(outcome.trace)
                     conversation.append(
-                        ChatMessage(role: "tool", content: outcome.result, tool_call_id: call.id, name: call.function.name),
+                        ChatMessage(
+                            role: "tool",
+                            parts: outcome.result.messageParts,
+                            tool_call_id: call.id,
+                            name: call.function.name
+                        ),
                         turnID: turnID,
                         round: iterations
                     )

@@ -42,10 +42,32 @@ public struct AgentToolDefinition: Codable, Sendable, Equatable, Identifiable {
 }
 
 /// An individual tool or group of functions that an agent can invoke.
+///
+/// A tool that returns only text implements `call`. A tool that returns images or files, such as a screenshot,
+/// implements `callResult` as well, and answers `call` with the result's `text` for callers that read only text:
+///
+/// ```swift
+/// func callResult(name: String, arguments: JSONValue) async throws -> AgentToolResult {
+///     .image(try await capture(), mimeType: "image/png", caption: "The window as it is now.")
+/// }
+///
+/// func call(name: String, arguments: JSONValue) async throws -> String {
+///     try await callResult(name: name, arguments: arguments).text
+/// }
+/// ```
 public protocol AgentTool: Sendable {
     var id: String { get }
     var definitions: [AgentToolDefinition] { get async }
+    /// What the call returns, as text.
     func call(name: String, arguments: JSONValue) async throws -> String
+    /// What the call returns, with any images or files; by default `call`'s text. The agent loop sends this.
+    func callResult(name: String, arguments: JSONValue) async throws -> AgentToolResult
+}
+
+public extension AgentTool {
+    func callResult(name: String, arguments: JSONValue) async throws -> AgentToolResult {
+        AgentToolResult(text: try await call(name: name, arguments: arguments))
+    }
 }
 
 /// A dynamic tool provider consulted on every turn of an agent loop.
@@ -66,7 +88,11 @@ public protocol AgentToolProvider: Sendable {
     func context() async -> AgentContext
     func availableTools() async -> [AgentToolDefinition]
     func availableSkills() async -> [AgentSkill]
+    /// What the tool returns, as text.
     func execute(name: String, arguments: JSONValue) async throws -> String
+    /// What the tool returns, with any images or files; by default `execute`'s text. The agent loop calls this, so
+    /// a provider whose tools return images implements it, and answers `execute` with the result's `text`.
+    func executeResult(name: String, arguments: JSONValue) async throws -> AgentToolResult
 }
 
 /// Thrown by `AgentToolProvider.execute` when the tool it was asked to run has gone away, for instance because the
@@ -93,6 +119,10 @@ public extension AgentToolProvider {
 
     func availableSkills() async -> [AgentSkill] {
         []
+    }
+
+    func executeResult(name: String, arguments: JSONValue) async throws -> AgentToolResult {
+        AgentToolResult(text: try await execute(name: name, arguments: arguments))
     }
 }
 
@@ -139,15 +169,19 @@ public struct StaticAgentToolProvider: AgentToolProvider {
     }
 
     public func execute(name: String, arguments: JSONValue) async throws -> String {
+        try await executeResult(name: name, arguments: arguments).text
+    }
+
+    public func executeResult(name: String, arguments: JSONValue) async throws -> AgentToolResult {
         if name == AgentSkill.loadToolName, !skills.isEmpty {
-            return try await AgentSkillTool(skills: skills).call(name: name, arguments: arguments)
+            return AgentToolResult(text: try await AgentSkillTool(skills: skills).call(name: name, arguments: arguments))
         }
         for tool in tools {
             let defs = await tool.definitions
             if defs.contains(where: { $0.name == name }) {
-                return try await tool.call(name: name, arguments: arguments)
+                return try await tool.callResult(name: name, arguments: arguments)
             }
         }
-        return "ERROR: \(name) is not an available tool."
+        return AgentToolResult(text: "ERROR: \(name) is not an available tool.")
     }
 }

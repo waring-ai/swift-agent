@@ -73,7 +73,13 @@ public struct ChatTimelineItem: Sendable, Equatable, Identifiable {
                 if let text = entry.message.content?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
                     items.append(ChatTimelineItem(id: entry.id, content: .assistant(text: text), isFolded: isFolded))
                 }
-                let steps = (entry.message.tool_calls ?? []).map { ChatToolStep(call: $0, result: results[$0.id]) }
+                let steps = (entry.message.tool_calls ?? []).map { call in
+                    ChatToolStep(
+                        call: call,
+                        result: results[call.id].map { $0.content ?? "" },
+                        attachments: results[call.id]?.attachments ?? []
+                    )
+                }
                 guard !steps.isEmpty else { continue }
                 if let last = items.last, case .tools(let previous) = last.content, last.isFolded == isFolded {
                     items[items.count - 1].content = .tools(previous + steps)
@@ -105,11 +111,11 @@ public struct ChatTimelineItem: Sendable, Equatable, Identifiable {
 
     // MARK: - Helpers
 
-    private static func resultsByCallID(in entries: [ContextEntry]) -> [String: String] {
-        var results: [String: String] = [:]
+    private static func resultsByCallID(in entries: [ContextEntry]) -> [String: ChatMessage] {
+        var results: [String: ChatMessage] = [:]
         for entry in entries where entry.kind == .toolResult {
             if let callID = entry.message.tool_call_id {
-                results[callID] = entry.message.content ?? ""
+                results[callID] = entry.message
             }
         }
         return results

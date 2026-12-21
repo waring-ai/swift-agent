@@ -109,6 +109,20 @@ enum GalleryFixtures {
         return hits.map { "\($0): matches \"\(query)\"" }.joined(separator: "\n")
     }
 
+    static let renderChart = MockTool.returning(
+        "charts__render",
+        description: "Renders a metric's weekly history as a chart image.",
+        parameters: ["metric": "string"]
+    ) { arguments in
+        guard arguments["metric"]?.stringValue == "coverage" else {
+            throw MockTool.Failure("Unknown metric. Known metrics: coverage.")
+        }
+        return .image(
+            .data(GalleryImages.coverageChart, mimeType: "image/png", name: "coverage.png"),
+            caption: "Weekly test coverage for swift-parser, last five weeks."
+        )
+    }
+
     static let runTests = MockTool(
         "shell__test",
         description: "Runs the test suite, optionally filtered.",

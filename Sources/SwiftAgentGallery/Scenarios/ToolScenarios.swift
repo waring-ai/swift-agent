@@ -3,8 +3,8 @@
 //  SwiftAgentGallery
 //
 //  Turns that call tools: a research turn over several rounds, read-only
-//  calls running together, calls that fail in each way a tool call can, and
-//  skills loaded on demand.
+//  calls running together, calls that fail in each way a tool call can, a
+//  tool that returns an image, and skills loaded on demand.
 //
 
 import SwiftAgent
@@ -91,6 +91,30 @@ extension MockScenario {
                     .text("""
                         There is no Lexer.swift (the tokenizer is Tokenizer.swift), my second call was malformed, and \
                         I have no deploy tool. Nothing was changed.
+                        """)
+                ])
+            ]
+        )
+    }()
+
+    static let imageResults: MockScenario = {
+        var agent = GalleryFixtures.researchAgent(identity: AgentIdentity(id: "charting", name: "Charting agent"))
+        agent.tools.append(GalleryFixtures.renderChart)
+        return MockScenario(
+            id: "tools.image-results",
+            title: "Image results",
+            summary: """
+                A tool that returns a chart as a PNG with a caption. The image goes back to the model as part of the \
+                tool result, and the chat shows it in the call's output.
+                """,
+            category: .tools,
+            systemImage: "chart.bar.xaxis",
+            steps: [
+                .turn(agent, "How has test coverage moved this month?", replies: [
+                    .calls(MockToolCall("charts__render", #"{"metric":"coverage"}"#)),
+                    .text("""
+                        Coverage rose from 61% to 78% over five weeks. The biggest step, eight points, came the week \
+                        5d4c3b2 added the tokenizer tests.
                         """)
                 ])
             ]

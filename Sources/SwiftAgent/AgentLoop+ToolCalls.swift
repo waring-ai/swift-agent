@@ -51,7 +51,7 @@ extension AgentLoop {
 
     /// What one tool call returned.
     struct ToolCallOutcome: Sendable {
-        var result: String
+        var result: AgentToolResult
         var trace: ToolCallTrace
         /// Whether the provider reported the tool gone, so it is withdrawn for the rest of the turn.
         var withdrawsTool: Bool
@@ -170,29 +170,29 @@ extension AgentLoop {
         let arguments = pending.start.arguments
         var withdrawsTool = false
 
-        let result: String
+        let result: AgentToolResult
         if pending.isMalformed {
-            result = "ERROR: Arguments for '\(name)' were not valid JSON, so the tool was not run. "
+            result = AgentToolResult(text: "ERROR: Arguments for '\(name)' were not valid JSON, so the tool was not run. "
                 + "Retry with a JSON object matching its parameters. Received: "
-                + summarize(arguments.stringValue ?? arguments.displayText, limit: 200)
+                + summarize(arguments.stringValue ?? arguments.displayText, limit: 200))
         } else if name == AgentSkill.loadToolName, !round.skills.isEmpty {
             do {
-                result = try await round.skillTool.call(
+                result = AgentToolResult(text: try await round.skillTool.call(
                     name: name,
                     arguments: arguments,
                     alreadyLoaded: round.loadedSkillIDs
-                )
+                ))
             } catch {
                 if error is CancellationError { throw error }
                 result = "ERROR: \(error)"
             }
         } else if let history = round.history, ContextHistoryTools.names.contains(name) {
-            result = history.call(name, arguments: arguments)
+            result = AgentToolResult(text: history.call(name, arguments: arguments))
         } else if withdrawn.contains(name) {
             result = "ERROR: \(AgentToolUnavailableError(name: name)) It has been removed from your tools."
         } else if round.allowedNames.contains(name) {
             do {
-                result = try await round.provider.execute(name: name, arguments: arguments)
+                result = try await round.provider.executeResult(name: name, arguments: arguments)
             } catch let error as AgentToolUnavailableError {
                 withdrawsTool = true
                 result = "ERROR: \(error) It has been removed from your tools."
@@ -208,7 +208,7 @@ extension AgentLoop {
             id: pending.start.id,
             name: shortToolName(name),
             argsSummary: summarize(arguments.displayText, limit: 80),
-            resultSummary: summarize(result, limit: 100),
+            resultSummary: summarize(result.summary, limit: 100),
             ms: formatDuration(callStart.duration(to: clock.now))
         )
         await round.observer.onToolCallComplete?(trace)

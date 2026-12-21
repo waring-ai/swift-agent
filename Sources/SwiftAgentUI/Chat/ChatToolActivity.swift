@@ -108,6 +108,12 @@ struct ChatToolStepRow: View {
                     ChatToolStateIcon(state: step.state)
                     Text(customTitle(step) ?? step.title)
                         .font(.callout.weight(.medium))
+                    if !step.attachments.isEmpty {
+                        Image(systemName: "photo")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .help(step.attachments.count == 1 ? "Returned an attachment" : "Returned attachments")
+                    }
                     if let subject = step.subject {
                         Text(subject)
                             .font(.caption.monospaced())
@@ -140,9 +146,14 @@ struct ChatToolStepRow: View {
                     .font(.caption.monospaced())
                     .textSelection(.enabled))
             }
-            if let result = step.result {
+            if let result = step.result, !result.isEmpty || step.attachments.isEmpty {
                 labelled(step.state == .failed ? "Error" : "Output",
                          ExpandableText(text: result, limit: 600, lineLimit: 8, isMonospaced: true))
+            }
+            if !step.attachments.isEmpty {
+                labelled("Attachments", ScrollView(.horizontal, showsIndicators: false) {
+                    ChatAttachmentStrip(attachments: step.attachments)
+                })
             }
         }
         .padding(8)

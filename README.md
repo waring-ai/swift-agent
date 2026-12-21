@@ -191,7 +191,7 @@ swift run SwiftAgentGallery
 
 Or open `Package.swift` in Xcode and run the `SwiftAgentGallery` scheme. Each scenario runs through the real `AgentLoop`
 against a scripted model (`ScriptedLLMClient`), so the conversations and requests it shows are the loop's own: tool
-rounds, parallel reads, tool errors, skills, templated prompts, attachments, each compaction strategy, endpoint
+rounds, parallel reads, tool errors, image results, skills, templated prompts, attachments, each compaction strategy, endpoint
 failures and several agents sharing one store. **Chat** shows one agent's conversation as a person sees it, and
 **Inspector** shows it in the inspector; **Replay** runs the scenario slowly into the live inspector. The **Chat
 playground** is an interactive `AgentChatView` over a pretend model, with the live inspector beside it on demand.
@@ -232,3 +232,30 @@ Keep a separate `AgentContext` for each agent conversation. Pass the returned
 Calling `AgentLoop.compact(context:...)` explicitly marks older entries inactive
 while keeping them searchable. For plain-message callers, `canonicalMessages`
 retains the transcript and `requestMessages` contains the recent window.
+
+### Images and files from tools
+
+A tool returns text from `call`. To return an image or a file as well, implement `callResult` and return an
+`AgentToolResult`; answer `call` with the result's text for callers that read only text:
+
+```swift
+struct ScreenshotTool: AgentTool {
+    let id = "screenshot"
+    var definitions: [AgentToolDefinition] { [/* … */] }
+
+    func callResult(name: String, arguments: JSONValue) async throws -> AgentToolResult {
+        .image(try await capturePNG(), mimeType: "image/png", caption: "The window as it is now.")
+    }
+
+    func call(name: String, arguments: JSONValue) async throws -> String {
+        try await callResult(name: name, arguments: arguments).text
+    }
+}
+```
+
+`StaticAgentToolProvider` passes results through. A provider of your own does the same by implementing
+`executeResult`; without it, the loop gets `execute`'s text. The loop sends a result as the tool message's content
+parts, an image as `image_url`, which suits a backend that maps tool results to a provider that takes images in
+them. OpenAI's Chat Completions takes only text in a tool message, so a backend for it sends
+`request.messages.movingToolAttachmentsToUserMessages()`, which moves each round's images and files into a user
+message after its results. Observation masking replaces an older result's images along with its text.

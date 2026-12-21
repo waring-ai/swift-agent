@@ -300,14 +300,17 @@ public struct ObservationMaskingCompactor: AgentContextCompactor, Codable, Senda
                 continue
             }
 
+            // An image or file outweighs any placeholder, so one is masked whatever the text's length.
             let content = msg.content ?? ""
-            if content.count <= config.minCharactersToMask {
+            let images = (msg.parts ?? []).filter { if case .image = $0 { true } else { false } }.count
+            let files = msg.attachments.count - images
+            if images + files == 0, content.count <= config.minCharactersToMask {
                 compacted.append(msg)
                 continue
             }
 
-            let placeholder = Self.placeholder(for: content)
-            guard placeholder.count < content.count else {
+            let placeholder = Self.placeholder(for: content, images: images, files: files)
+            guard images + files > 0 || placeholder.count < content.count else {
                 compacted.append(msg)
                 continue
             }
@@ -326,6 +329,27 @@ public struct ObservationMaskingCompactor: AgentContextCompactor, Codable, Senda
         let lineCount = max(1, content.split(separator: "\n", omittingEmptySubsequences: false).count)
         let unit = lineCount == 1 ? "line" : "lines"
         return "Previous \(lineCount) \(unit) omitted for brevity."
+    }
+
+    /// The placeholder for a masked observation that also held `images` images and `files` files, such as
+    /// "Previous 3 lines and 1 image omitted for brevity."
+    public static func placeholder(for content: String, images: Int, files: Int) -> String {
+        guard images + files > 0 else { return placeholder(for: content) }
+        var pieces: [String] = []
+        if !content.isEmpty {
+            let lineCount = content.split(separator: "\n", omittingEmptySubsequences: false).count
+            pieces.append("\(lineCount) \(lineCount == 1 ? "line" : "lines")")
+        }
+        if images > 0 {
+            pieces.append("\(images) \(images == 1 ? "image" : "images")")
+        }
+        if files > 0 {
+            pieces.append("\(files) \(files == 1 ? "file" : "files")")
+        }
+        let listed = pieces.count > 1
+            ? pieces.dropLast().joined(separator: ", ") + " and " + (pieces.last ?? "")
+            : pieces.joined()
+        return "Previous \(listed) omitted for brevity."
     }
 }
 

@@ -3,7 +3,7 @@
 //  SwiftAgentGallery
 //
 //  A tool with one function whose answers come from a closure, so a scenario
-//  can return canned output, vary it by argument, or throw.
+//  can return canned output, vary it by argument, return images, or throw.
 //
 
 import SwiftAgent
@@ -25,7 +25,7 @@ struct MockTool: AgentTool {
 
     let id: String
     let definitions: [AgentToolDefinition]
-    private let respond: @Sendable (JSONValue) throws -> String
+    private let respond: @Sendable (JSONValue) throws -> AgentToolResult
 
     // MARK: - Init
 
@@ -37,6 +37,18 @@ struct MockTool: AgentTool {
         isReadOnly: Bool = true,
         respond: @escaping @Sendable (JSONValue) throws -> String
     ) {
+        self.init(name, description: description, parameters: parameters, isReadOnly: isReadOnly, results: { arguments in
+            AgentToolResult(text: try respond(arguments))
+        })
+    }
+
+    private init(
+        _ name: String,
+        description: String,
+        parameters: KeyValuePairs<String, String>,
+        isReadOnly: Bool,
+        results: @escaping @Sendable (JSONValue) throws -> AgentToolResult
+    ) {
         self.id = name
         self.definitions = [
             AgentToolDefinition(
@@ -46,7 +58,18 @@ struct MockTool: AgentTool {
                 isReadOnly: isReadOnly
             )
         ]
-        self.respond = respond
+        self.respond = results
+    }
+
+    /// A tool whose answers can carry images and files as well as text.
+    static func returning(
+        _ name: String,
+        description: String,
+        parameters: KeyValuePairs<String, String> = [:],
+        isReadOnly: Bool = true,
+        result: @escaping @Sendable (JSONValue) throws -> AgentToolResult
+    ) -> MockTool {
+        MockTool(name, description: description, parameters: parameters, isReadOnly: isReadOnly, results: result)
     }
 
     /// A tool that answers every call with `output`.
@@ -62,8 +85,12 @@ struct MockTool: AgentTool {
 
     // MARK: - AgentTool
 
-    func call(name: String, arguments: JSONValue) async throws -> String {
+    func callResult(name: String, arguments: JSONValue) async throws -> AgentToolResult {
         try respond(arguments)
+    }
+
+    func call(name: String, arguments: JSONValue) async throws -> String {
+        try respond(arguments).text
     }
 
     // MARK: - Helpers

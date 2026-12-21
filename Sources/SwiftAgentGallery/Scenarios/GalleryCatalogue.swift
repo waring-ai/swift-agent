@@ -14,6 +14,7 @@ enum GalleryCatalogue {
         .repositoryResearch,
         .parallelReads,
         .toolErrors,
+        .imageResults,
         .skills,
         .promptAnatomy,
         .attachments,

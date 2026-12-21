@@ -29,6 +29,8 @@ public struct ChatToolStep: Sendable, Equatable, Identifiable {
     public var state: State
     /// What the tool returned; nil while it runs.
     public var result: String?
+    /// The images and files the tool returned with `result`.
+    public var attachments: [ChatAttachment]
     /// How long the call took, formatted, when known.
     public var duration: String?
 
@@ -40,6 +42,7 @@ public struct ChatToolStep: Sendable, Equatable, Identifiable {
         arguments: JSONValue = .object([:]),
         state: State = .running,
         result: String? = nil,
+        attachments: [ChatAttachment] = [],
         duration: String? = nil
     ) {
         self.id = id
@@ -47,18 +50,20 @@ public struct ChatToolStep: Sendable, Equatable, Identifiable {
         self.arguments = arguments
         self.state = state
         self.result = result
+        self.attachments = attachments
         self.duration = duration
     }
 
-    /// The step for `call`, finished with `result` when there is one.
-    public init(call: ToolCall, result: String?) {
+    /// The step for `call`, finished with `result` and its `attachments` when there is one.
+    public init(call: ToolCall, result: String?, attachments: [ChatAttachment] = []) {
         let arguments = JSONValue.parse(call.function.arguments) ?? .string(call.function.arguments)
         self.init(
             id: call.id,
             name: call.function.name,
             arguments: arguments,
             state: result.map(Self.state(of:)) ?? .running,
-            result: result
+            result: result,
+            attachments: attachments
         )
     }
 

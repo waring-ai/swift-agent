@@ -27,6 +27,21 @@ final class ChatTimelineTests: XCTestCase {
         XCTAssertEqual(items[3].content, .assistant(text: "Done."))
     }
 
+    func testToolResultAttachmentsReachTheirSteps() {
+        let image = ChatAttachment.data(Data([1]), mimeType: "image/png", name: "chart.png")
+        let entries = [
+            entry("a1", ChatMessage(role: "assistant", tool_calls: [call("c1", "charts__render", "{}")])),
+            entry("r1", ChatMessage(role: "tool", parts: [.image(image)], tool_call_id: "c1", name: "charts__render"))
+        ]
+
+        let items = ChatTimelineItem.items(in: entries)
+
+        guard case .tools(let steps) = items.first?.content else { return XCTFail("expected tools") }
+        XCTAssertEqual(steps.first?.attachments, [image])
+        XCTAssertEqual(steps.first?.result, "")
+        XCTAssertEqual(steps.first?.state, .succeeded)
+    }
+
     func testFoldedEntriesStayAndSummariesAndUpdatesBecomeNotices() {
         let items = ChatTimelineItem.items(in: InspectorSamples.context)
 
