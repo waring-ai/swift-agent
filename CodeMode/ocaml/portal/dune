@@ -1,0 +1,6 @@
+; Unwrapped, so the toplevel can export the module as Portal. A module compiled inside the executable would be renamed
+; Dune__exe__Portal and its .cmi would not be found.
+(library
+ (name portal)
+ (wrapped false)
+ (libraries js_of_ocaml yojson))

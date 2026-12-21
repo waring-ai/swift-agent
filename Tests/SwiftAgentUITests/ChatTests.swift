@@ -73,6 +73,19 @@ final class ChatTimelineTests: XCTestCase {
         XCTAssertEqual(search.subject, "quote")
     }
 
+    func testScriptStepsShowTheirFirstStatement() {
+        let code = "(* Find crashes *)\nopen Yojson.Safe.Util\n\nlet issues = Github.search_issues ~query:\"crash\" ()\n"
+        let run = ChatToolStep(id: "1", name: "run_ocaml",
+                               arguments: .object(["code": .string(code), "timeout_seconds": .int(30)]))
+        XCTAssertEqual(run.title, "Run OCaml")
+        XCTAssertEqual(run.script, code)
+        XCTAssertEqual(run.subject, "let issues = Github.search_issues ~query:\"crash\" ()")
+
+        let prefixed = ChatToolStep(id: "2", name: "portal__run_ocaml", arguments: .object(["code": .string("  ")]))
+        XCTAssertEqual(prefixed.title, "Run OCaml")
+        XCTAssertNil(prefixed.script)
+    }
+
     func testMarkdownSplitsFencedCodeAndRewritesBullets() {
         let blocks = ChatMarkdown.blocks(in: "Intro\n\n```swift\nlet a = 1\n```\n- one\n```\nopen")
 

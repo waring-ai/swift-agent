@@ -141,8 +141,11 @@ struct ChatToolStepRow: View {
 
     private var detail: some View {
         VStack(alignment: .leading, spacing: 6) {
-            if step.arguments.objectValue?.isEmpty != true {
-                labelled("Input", Text(step.arguments.prettyText())
+            if let script = step.script {
+                labelled("Script", ExpandableText(text: script, limit: 1200, lineLimit: 16, isMonospaced: true))
+            }
+            if let input = inputShown, input.objectValue?.isEmpty != true {
+                labelled("Input", Text(input.prettyText())
                     .font(.caption.monospaced())
                     .textSelection(.enabled))
             }
@@ -159,6 +162,16 @@ struct ChatToolStepRow: View {
         .padding(8)
         .frame(maxWidth: 560, alignment: .leading)
         .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
+    }
+
+    /// The arguments to show as JSON: all of them, or for a script the ones beside its code.
+    private var inputShown: JSONValue? {
+        guard step.script != nil else {
+            return step.arguments
+        }
+        var fields = step.arguments.objectValue ?? [:]
+        fields["code"] = nil
+        return fields.isEmpty ? nil : .object(fields)
     }
 
     private func labelled(_ title: String, _ content: some View) -> some View {
@@ -227,6 +240,16 @@ extension View {
         ChatToolActivity(steps: [
             ChatToolStep(id: "3", name: "shell__test", arguments: .object(["filter": .string("TokenizerTests")]))
         ])
+        ChatToolActivity(steps: [
+            ChatToolStep(
+                id: "4",
+                name: "run_ocaml",
+                arguments: .object(["code": .string("open Yojson.Safe.Util\nlet issues = Github.search_issues ~query:\"crash\" ()")]),
+                state: .succeeded,
+                result: "run r-3fa2c1 · ok · 0.42 s · 1 tool call",
+                duration: "0.4s"
+            )
+        ], isExpanded: true)
     }
     .padding()
     .frame(width: 520)

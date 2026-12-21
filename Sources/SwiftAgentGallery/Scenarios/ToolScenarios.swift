@@ -165,4 +165,29 @@ extension MockScenario {
             ]
         )
     }()
+
+    static let codeMode: MockScenario = {
+        var agent = GalleryFixtures.researchAgent(identity: AgentIdentity(id: "scripting", name: "Scripting agent"))
+        agent.tools = [GalleryFixtures.runOCaml]
+        return MockScenario(
+            id: "tools.code-mode",
+            title: "Code Mode",
+            summary: """
+                An agent with Code Mode (SwiftAgentCodeMode) gets one OCaml script tool in place of its repository \
+                tools. One script searches, reads three files at once and prints only the answer. The chat shows the \
+                script's first line and opens into the whole script. The gallery answers with a canned run summary.
+                """,
+            category: .tools,
+            systemImage: "curlybraces",
+            steps: [
+                .turn(agent, "Which tokenizer tests mention quotes, and do they pass?", replies: [
+                    .calls(MockToolCall("run_ocaml", GalleryFixtures.codeModeScriptArguments)),
+                    .text("""
+                        Two tests mention quotes. `testKeepsQuotedStrings` fails: the closing quote is dropped. \
+                        `testEscapedQuotes` passes.
+                        """)
+                ])
+            ]
+        )
+    }()
 }

@@ -19,12 +19,27 @@ public struct AgentToolDefinition: Codable, Sendable, Equatable, Identifiable {
     /// together; any other call runs on its own, after the calls before it and before the calls after it. It isn't
     /// sent to the model.
     public var isReadOnly: Bool
+    /// The JSON Schema of what the tool returns, when it returns JSON of a known shape. Code Mode turns it into typed
+    /// results for scripts. It isn't sent to the model.
+    public var outputSchema: JSONValue?
+    /// The name of the service or app the tool belongs to, such as "GitHub", for grouping tools that don't carry it in
+    /// a `source__tool` name. It isn't sent to the model.
+    public var source: String?
 
-    public init(name: String, description: String, parameters: JSONValue, isReadOnly: Bool = false) {
+    public init(
+        name: String,
+        description: String,
+        parameters: JSONValue,
+        isReadOnly: Bool = false,
+        outputSchema: JSONValue? = nil,
+        source: String? = nil
+    ) {
         self.name = name
         self.description = description
         self.parameters = parameters
         self.isReadOnly = isReadOnly
+        self.outputSchema = outputSchema
+        self.source = source
     }
 
     public init(from decoder: any Decoder) throws {
@@ -34,6 +49,8 @@ public struct AgentToolDefinition: Codable, Sendable, Equatable, Identifiable {
         parameters = try container.decode(JSONValue.self, forKey: .parameters)
         // Definitions encoded before the flag existed decode as tools that may change things.
         isReadOnly = try container.decodeIfPresent(Bool.self, forKey: .isReadOnly) ?? false
+        outputSchema = try container.decodeIfPresent(JSONValue.self, forKey: .outputSchema)
+        source = try container.decodeIfPresent(String.self, forKey: .source)
     }
 
     public var chatTool: ChatTool {

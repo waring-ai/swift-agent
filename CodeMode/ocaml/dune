@@ -1,0 +1,22 @@
+(executable
+ (name portal_top)
+ (modules portal_top)
+ (libraries portal js_of_ocaml js_of_ocaml-toplevel yojson)
+ (link_flags (:standard -linkall))
+ (modes byte))
+
+; Units scripts may use: Stdlib, Yojson and Portal. Js_of_ocaml is linked but not exported.
+(rule
+ (targets export.txt)
+ (action (progn
+  (run jsoo_listunits -o export.txt stdlib yojson)
+  (bash "echo Portal >> export.txt"))))
+
+(rule
+ (targets toplevel.js)
+ (deps portal/.portal.objs/byte/portal.cmi)
+ (action
+  (run %{bin:js_of_ocaml} --toplevel --target-env browser --export %{dep:export.txt}
+       -I portal/.portal.objs/byte
+       --disable shortvar -w no-missing-effects-backend --opt 3
+       %{dep:portal_top.bc} -o %{targets})))

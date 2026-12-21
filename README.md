@@ -6,8 +6,9 @@ A provider-neutral agent loop for Swift, and SwiftUI views for chatting with its
 | --- | --- |
 | `SwiftAgent` | The agent loop, tools, skills, compaction and the context model (`AgentContext`, `ContextEntry`, `ContextWindow`). |
 | `SwiftAgentUI` | SwiftUI views for chatting with agents, presenting teams of them over your own canvas, and inspecting an agent's context and requests. Depends on `SwiftAgent`; apps that don't import it don't build it. |
+| `SwiftAgentCodeMode` | Code Mode: an agent calls its tools from typed OCaml scripts instead of one call at a time, set per agent. Depends on `SwiftAgent`, with the `swift-agent-ocaml` runner. macOS. |
 
-Both need macOS 13 or iOS 16.
+`SwiftAgent` and `SwiftAgentUI` need macOS 13 or iOS 16. `SwiftAgentCodeMode` runs scripts on macOS 13.
 
 ## SwiftAgentUI
 
@@ -259,3 +260,49 @@ parts, an image as `image_url`, which suits a backend that maps tool results to 
 them. OpenAI's Chat Completions takes only text in a tool message, so a backend for it sends
 `request.messages.movingToolAttachmentsToUserMessages()`, which moves each round's images and files into a user
 message after its results. Observation masking replaces an older result's images along with its text.
+
+## SwiftAgentCodeMode
+
+Code Mode gives an agent four tools in place of, or beside, its own: `search_tools`, `describe_tools`, `run_ocaml` and
+`inspect_run`. The agent finds the tools it needs, reads their typed OCaml signatures, and runs one script that chains
+the calls, filters and joins what they return, and prints only the answer. The whole script type-checks before any tool
+is called. Tools with an `outputSchema` give the script OCaml records rather than JSON.
+
+Wrap each agent's provider in its own `CodeModeToolProvider`, so each agent has its own settings and its own runs:
+
+```swift
+.product(name: "SwiftAgentCodeMode", package: "swift-agent"),
+
+let researcher = CodeModeToolProvider(
+    base: StaticAgentToolProvider(systemPrompt: prompt, tools: tools),
+    configuration: CodeModeConfiguration(
+        exposure: .replacing(except: ["read_file"]),   // scriptable tools move behind run_ocaml; read_file stays direct
+        scriptable: .sources(["github", "memory"])     // what scripts may call; everything else stays a direct tool
+    )
+)
+let reviewer = CodeModeToolProvider(base: reviewerTools, configuration: .off)   // calls its tools directly
+
+await researcher.engine.update { $0.limits.defaultSeconds = 30 }   // applies from the agent's next step
+let runs = await researcher.engine.runs                            // what its scripts did, newest first
+```
+
+| Setting | What it does |
+| --- | --- |
+| `exposure` | `.off`; `.alongside` keeps every direct tool and adds Code Mode's; `.replacing(except:)` hides the tools scripts can call, except those named. |
+| `scriptable` | Which tools scripts may call: `.all`, `.none`, `.named`, `.sources` (the `source__` prefix or the definition's `source`) or `.matching`. |
+| `names` | Code Mode's tool names, with an optional prefix such as `portal__`. |
+| `limits` | Script size, default and longest timeout, concurrent and batched calls, memory, concurrent runs and runs kept. |
+| `offersSkill` | Whether the agent is offered the `code-mode` skill that teaches the workflow. |
+
+Scripts call the base provider's `executeResult`, so local tools and tools from other services (such as Agent Portal's,
+through `PortalToolProvider`) can be called from the same script. A tool result starting with `ERROR` reaches the
+script as `Portal.Tool_error`. Images and files that tools return go back with the run's summary. Tools are grouped
+into one OCaml module per source (`github__search_issues` is `Github.search_issues`). Tools without a `source__`
+prefix are grouped by their definition's `source`, or else into `Tools`.
+
+Each script runs in a fresh `swift-agent-ocaml` process, which is killed at its deadline, past its memory limit or when
+the turn is cancelled. Inside it, scripts reach only Stdlib, Yojson and the tool bridge: no files, network or processes.
+`ProcessCodeRunner.bundled()` finds the runner beside the app's executable, in `Contents/Library/Helpers` or
+`Contents/MacOS`, or in SwiftPM's build products. An app embeds the `swift-agent-ocaml` product there. Without a
+runner, Code Mode stays off and the agent keeps its direct tools. In chat views, a `run_ocaml` call shows the script's
+first line and opens into the whole script. CodeMode/README.md covers the OCaml toplevel.

@@ -15,6 +15,7 @@ enum GalleryCatalogue {
         .parallelReads,
         .toolErrors,
         .imageResults,
+        .codeMode,
         .skills,
         .promptAnatomy,
         .attachments,

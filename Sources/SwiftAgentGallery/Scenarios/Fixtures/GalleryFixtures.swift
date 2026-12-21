@@ -123,6 +123,44 @@ enum GalleryFixtures {
         )
     }
 
+    /// Code Mode's script tool, answered with the summary a run of `codeModeScript` gives.
+    static let runOCaml = MockTool(
+        "run_ocaml",
+        description: "Run an OCaml script that calls tools and get back what it printed.",
+        parameters: ["code": "string"],
+        isReadOnly: false,
+        output: """
+            run r-3fa2c1 · ok · 0.84 s · 4 tool calls
+            --- stdout ---
+            testKeepsQuotedStrings: failed (closing quote dropped)
+            testEscapedQuotes: passed
+            --- calls ---
+            #1 search__code 112 ms ok
+            #2-3 Portal.all [files__read ×2] 64 ms ok
+            #4 shell__test 512 ms ok
+            Details: inspect_run {"run_id":"r-3fa2c1"}
+            """
+    )
+
+    static let codeModeScript = """
+        open Yojson.Safe.Util
+
+        let tests =
+          Search.code ~query:"Quoted" () |> member "matches" |> to_list
+          |> List.map (fun m -> m |> member "path" |> to_string)
+
+        let sources = Portal.all (List.map (fun path -> ("files__read", `Assoc [("path", `String path)])) tests)
+
+        let () =
+          let run = Shell.test ~filter:"TokenizerTests" () |> member "results" |> to_list in
+          List.iter (fun r -> Printf.printf "%s: %s\\n" (r |> member "name" |> to_string) (r |> member "outcome" |> to_string)) run
+        """
+
+    static var codeModeScriptArguments: String {
+        let arguments: JSONValue = .object(["code": .string(codeModeScript)])
+        return (try? String(decoding: JSONEncoder().encode(arguments), as: UTF8.self)) ?? "{}"
+    }
+
     static let runTests = MockTool(
         "shell__test",
         description: "Runs the test suite, optionally filtered.",
