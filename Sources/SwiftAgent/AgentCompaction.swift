@@ -674,7 +674,8 @@ public struct LLMSummaryCompactor: AgentContextCompactor, Codable, Sendable, Equ
     /// Summarizes `messages` from the last checkpoint (or after the initial user message) up to
     /// `sliceEndExclusive` into a single checkpoint. Returns `messages` unchanged when there is
     /// nothing to fold or the summarizer returns nothing usable: no text, a summary the output limit or a filter
-    /// stopped, or tool calls. Folding history into part of a summary would lose the rest of it.
+    /// stopped, or tool calls. Folding history into part of a summary would lose the rest of it. An in-conversation
+    /// summary answered with tool calls is asked for once more first.
     private func fold(
         _ messages: [ChatMessage],
         lastCheckpointIndex: Int?,
@@ -736,20 +737,22 @@ public struct LLMSummaryCompactor: AgentContextCompactor, Codable, Sendable, Equ
             && Self.hasBalancedToolCalls(prefix)
 
         let summaryRequest: ChatCompletionRequest
+        var inConversationHistory: [ChatMessage]?
         if useInConversation {
             // The prefix as the turn sent it: a strategy that masks observations in requests masks them here too.
             let sent = masking.map { ObservationMaskingCompactor(config: $0).compact(prefix) } ?? prefix
-            summaryRequest = Self.inConversationRequest(
-                extending: sent,
-                directive: ChatMessage(
-                    role: "user",
-                    content: """
-                    \(systemPrompt)
+            let history = sent + [ChatMessage(
+                role: "user",
+                content: """
+                \(systemPrompt)
 
-                    Produce the summary covering the conversation above up to this point. \
-                    Do not call any tools; output only the summary text.
-                    """
-                ),
+                Produce the summary covering the conversation above up to this point. \
+                Do not call any tools; output only the summary text.
+                """
+            )]
+            inConversationHistory = history
+            summaryRequest = Self.inConversationRequest(
+                history: history,
                 model: summaryModel,
                 turnContext: turnContext,
                 connection: connection
@@ -768,8 +771,20 @@ public struct LLMSummaryCompactor: AgentContextCompactor, Codable, Sendable, Equ
             )
         }
 
-        let response = try await llm.complete(summaryRequest, connection: connection)
-        let summarySpend = Pricing.spend(model: summaryModel, usage: response.usage, prices: connection.prices)
+        var response = try await llm.complete(summaryRequest, connection: connection)
+        var summarySpend = Pricing.spend(model: summaryModel, usage: response.usage, prices: connection.prices)
+        if let inConversationHistory, let refusal = Self.toolCallRefusal(for: response.choices.first) {
+            // Forbidding tools with `tool_choice` or leaving them out would change the request, which costs the
+            // cached history on some providers. Answering the call only adds to its end.
+            let retry = Self.inConversationRequest(
+                history: inConversationHistory + refusal,
+                model: summaryModel,
+                turnContext: turnContext,
+                connection: connection
+            )
+            response = try await llm.complete(retry, connection: connection)
+            summarySpend += Pricing.spend(model: summaryModel, usage: response.usage, prices: connection.prices)
+        }
         let choice = response.choices.first
         let summaryBody = (choice?.message.content ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -804,18 +819,34 @@ public struct LLMSummaryCompactor: AgentContextCompactor, Codable, Sendable, Equ
         )
     }
 
-    /// A summary request that is the turn's own request with `directive` after it: the turn's prompt, `sent` and the
-    /// turn's tools. Given the turn's prompt as sections, the request's metadata describes it as that conversation,
-    /// so a client that sends the prompt by section sends it as it sent the turn's rounds.
+    /// What to add after a summary request the model answered with tool calls, so it can be asked once more: the
+    /// calls, each answered without running it. Nil when the reply has no calls or can't be continued.
+    private static func toolCallRefusal(for choice: Choice?) -> [ChatMessage]? {
+        guard let choice, !choice.isCutOff, !choice.isFiltered,
+              let calls = choice.message.tool_calls, !calls.isEmpty
+        else { return nil }
+        let refusal = [choice.message] + calls.map { call in
+            ChatMessage(
+                role: "tool",
+                content: "ERROR: Tools are not available while summarizing. Reply with only the summary text.",
+                tool_call_id: call.id,
+                name: call.function.name
+            )
+        }
+        return hasBalancedToolCalls(refusal) ? refusal : nil
+    }
+
+    /// A summary request that extends the turn's own request: the turn's prompt, `history`, which is what the turn
+    /// sent with the summary directive after it, and the turn's tools. Given the turn's prompt as sections, the
+    /// request's metadata describes it as that conversation, so a client that sends the prompt by section sends it as
+    /// it sent the turn's rounds.
     static func inConversationRequest(
-        extending sent: [ChatMessage],
-        directive: ChatMessage,
+        history: [ChatMessage],
         model: String,
         turnContext: AgentCompactionContext,
         connection: LLMSnapshot
     ) -> ChatCompletionRequest {
         let system = turnContext.prompt?.render() ?? turnContext.systemPrompt ?? ""
-        let history = sent + [directive]
         var metadata: AgentRequestMetadata?
         if let prompt = turnContext.prompt {
             var conversation = AgentContext(id: prompt.id, history: history)

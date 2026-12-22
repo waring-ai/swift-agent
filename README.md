@@ -257,7 +257,8 @@ The loop handles these itself:
 | --- | --- |
 | The output limit cuts a reply off (`finish_reason` is `length` or `max_tokens`) | Asks the model to go on, up to 3 times. `reply` is the whole text. |
 | A reply has neither text nor tool calls | Asks again, up to 2 times. If it is still empty, throws `emptyResponse`, or returns the empty reply when tools ran. |
-| Compaction fails, or its summary is empty or cut off | Goes on with the history it had, reports `onCompactionFailure`, and tries again after 5 rounds. |
+| An in-conversation summary request is answered with tool calls | Refuses the calls without running them and asks once more. |
+| Compaction fails, or its summary is empty, cut off or still tool calls | Goes on with the history it had, reports `onCompactionFailure`, and tries again after 5 rounds. |
 
 `AgentLoop.compact`, which a host calls itself, still throws when the summary request fails.
 

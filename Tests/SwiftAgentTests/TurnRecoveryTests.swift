@@ -6,7 +6,7 @@ private actor RecoveryLLMClient: AgentLLMClient {
     private var replies: [Result<Choice, LLMError>]
     private var summaries: [Result<Choice, LLMError>]
     private(set) var requests: [ChatCompletionRequest] = []
-    private(set) var summaryRequests = 0
+    private(set) var summaryRequests: [ChatCompletionRequest] = []
 
     init(_ replies: [Result<Choice, LLMError>], summaries: [Result<Choice, LLMError>] = []) {
         self.replies = replies
@@ -16,7 +16,7 @@ private actor RecoveryLLMClient: AgentLLMClient {
     func complete(_ request: ChatCompletionRequest, connection: LLMSnapshot) async throws -> ChatCompletionResponse {
         let usage = Usage(prompt_tokens: 10, completion_tokens: 1, total_tokens: 11, cost: 0.01)
         if request.metadata?.purpose == .compaction {
-            summaryRequests += 1
+            summaryRequests.append(request)
             guard !summaries.isEmpty else { throw LLMError.badResponse("no summary scripted") }
             return ChatCompletionResponse(choices: [try summaries.removeFirst().get()], usage: usage)
         }
@@ -186,7 +186,7 @@ final class TurnRecoveryTests: XCTestCase {
         XCTAssertEqual(result.reply, "Done.")
         XCTAssertTrue(result.context.entries.allSatisfy(\.isActive))
         let summaryRequests = await llm.summaryRequests
-        XCTAssertEqual(summaryRequests, 1)
+        XCTAssertEqual(summaryRequests.count, 1)
         let failures = await log.compactionFailures
         XCTAssertEqual(failures, ["Compaction failed: LLM error 500: Down"])
     }
@@ -215,6 +215,50 @@ final class TurnRecoveryTests: XCTestCase {
         XCTAssertEqual(failures, ["Compaction returned no usable summary."])
     }
 
+    func testAnInConversationSummaryThatCallsToolsIsAskedForOnceMore() async throws {
+        let llm = RecoveryLLMClient(
+            [tools("write"), tools("write"), text("Done.")],
+            summaries: [tools("write", "hang"), text("Wrote.")]
+        )
+
+        let result = try await run(llm, compaction: summarizingInConversation)
+
+        XCTAssertTrue(result.context.entries.contains { $0.kind == .summary })
+        let requests = await llm.summaryRequests
+        XCTAssertEqual(requests.count, 2)
+        let first = try XCTUnwrap(requests.first)
+        let retry = try XCTUnwrap(requests.last)
+        // Only additions at the end, so the provider still has the first request in its prompt cache.
+        XCTAssertEqual(Array(retry.messages.prefix(first.messages.count)), first.messages)
+        XCTAssertEqual(retry.messages.dropFirst(first.messages.count).map(\.role), ["assistant", "tool", "tool"])
+        XCTAssertEqual(retry.messages.suffix(2).map(\.tool_call_id), ["c0", "c1"])
+        XCTAssertEqual(retry.tools, first.tools)
+        XCTAssertEqual(retry.tool_choice, first.tool_choice)
+        XCTAssertEqual(retry.metadata?.conversation?.messages(in: retry.metadata?.window), retry.messages)
+        let writes = await provider.writes
+        XCTAssertEqual(writes, 2, "the summarizer's calls aren't run")
+        XCTAssertEqual(result.spend.usd, 0.05, accuracy: 0.0001, "three rounds and both summary requests")
+        let failures = await log.compactionFailures
+        XCTAssertEqual(failures, [])
+    }
+
+    func testASummaryThatKeepsCallingToolsIsGivenUpAfterOneRetry() async throws {
+        let llm = RecoveryLLMClient(
+            [tools("write"), tools("write"), text("Done.")],
+            summaries: [tools("write"), tools("write"), text("Unreached.")]
+        )
+
+        let result = try await run(llm, compaction: summarizingInConversation)
+
+        XCTAssertEqual(result.reply, "Done.")
+        XCTAssertFalse(result.context.entries.contains { $0.kind == .summary })
+        let requests = await llm.summaryRequests
+        XCTAssertEqual(requests.count, 2)
+        XCTAssertEqual(result.spend.usd, 0.05, accuracy: 0.0001)
+        let failures = await log.compactionFailures
+        XCTAssertEqual(failures, ["Compaction returned no usable summary."])
+    }
+
     func testCompactingBetweenTurnsStillThrows() async {
         let context = AgentContext(history: [
             ChatMessage(role: "user", content: "Hi"), ChatMessage(role: "assistant", content: "Hello.")
@@ -233,6 +277,11 @@ final class TurnRecoveryTests: XCTestCase {
     private let connection = LLMSnapshot(baseURL: "https://example.com", apiKey: "test")
     /// Summarizes once two rounds of tool calls have run, keeping the last.
     private let summarizing = AgentCompactionStrategy.llmSummary(accumulateTurns: 1, tailTurns: 1)
+    private let summarizingInConversation = AgentCompactionStrategy.llmSummary(
+        accumulateTurns: 1,
+        tailTurns: 1,
+        inConversationSummary: true
+    )
 
     private func run(
         _ llm: RecoveryLLMClient,
