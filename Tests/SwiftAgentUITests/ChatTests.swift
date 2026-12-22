@@ -175,6 +175,64 @@ final class AgentChatSessionTests: XCTestCase {
         XCTAssertTrue(session.context.entries.isEmpty)
     }
 
+    func testAFailureAfterToolsKeepsTheirWorkAndRetryCarriesOn() async {
+        let attempts = Attempts()
+        let session = AgentChatSession { context, prompt, observer in
+            if await attempts.next() == 1 {
+                await observer.onContextUpdate?(Self.afterOneTool(context, prompt))
+                throw LLMError.api(503, "Overloaded")
+            }
+            XCTAssertEqual(prompt, [], "the prompt is already in the conversation")
+            var context = context
+            context.append(ChatMessage(role: "assistant", content: "Done."))
+            return AgentTurnResult(reply: "Done.", messages: context.history, toolCalls: [], spend: .zero,
+                                   durationMs: "0.0s", context: context)
+        }
+
+        session.send("Write it")
+        await session.waitUntilIdle()
+        guard case .failed = session.status else { return XCTFail("expected a failure") }
+        XCTAssertEqual(session.pendingPrompt, [.text("Write it")])
+        XCTAssertEqual(session.context.entries.map(\.kind), [.user, .assistant, .toolResult])
+        XCTAssertEqual(session.timeline.count, 2, "the prompt shows once, then its tool call")
+
+        session.retry()
+        await session.waitUntilIdle()
+        XCTAssertEqual(session.status, .idle)
+        XCTAssertNil(session.pendingPrompt)
+        XCTAssertEqual(session.timeline.last?.content, .assistant(text: "Done."))
+        XCTAssertEqual(session.context.entries.filter { $0.kind == .user }.count, 1)
+    }
+
+    func testAStoppedTurnMayStillReportWhatItsToolsDid() async {
+        let session = AgentChatSession { context, prompt, observer in
+            try? await Task.sleep(for: .seconds(30))
+            await observer.onContextUpdate?(Self.afterOneTool(context, prompt))
+            throw CancellationError()
+        }
+        session.send("Write it")
+        session.stop()
+        XCTAssertTrue(session.context.entries.isEmpty)
+        await session.waitUntilIdle()
+
+        XCTAssertEqual(session.status, .stopped)
+        XCTAssertEqual(session.context.entries.map(\.kind), [.user, .assistant, .toolResult])
+        XCTAssertEqual(session.discardPendingPrompt(), [.text("Write it")])
+    }
+
+    func testResettingIgnoresWhatAStoppedTurnReports() async {
+        let session = AgentChatSession { context, prompt, observer in
+            try? await Task.sleep(for: .seconds(30))
+            await observer.onContextUpdate?(Self.afterOneTool(context, prompt))
+            throw CancellationError()
+        }
+        session.send("Write it")
+        session.reset()
+        await session.waitUntilIdle()
+
+        XCTAssertTrue(session.context.entries.isEmpty)
+    }
+
     func testToolCallsShowWhileTheTurnRuns() async {
         let holder = SessionHolder()
         let session = AgentChatSession { context, prompt, observer in
@@ -203,6 +261,16 @@ final class AgentChatSessionTests: XCTestCase {
     }
 
     // MARK: - Helpers
+
+    /// `context` once a turn for `prompt` has run one tool.
+    nonisolated static func afterOneTool(_ context: AgentContext, _ prompt: [ChatContentPart]) -> AgentContext {
+        var context = context
+        let call = ToolCall(id: "c1", function: FunctionCall(name: "write", arguments: "{}"))
+        context.append(ChatMessage(role: "user", parts: prompt))
+        context.append(ChatMessage(role: "assistant", tool_calls: [call]))
+        context.append(ChatMessage(role: "tool", content: "written", tool_call_id: "c1", name: "write"))
+        return context
+    }
 
     /// A turn that adds the prompt and `text` as the reply.
     nonisolated static func reply(_ text: String) -> AgentChatSession.Turn {

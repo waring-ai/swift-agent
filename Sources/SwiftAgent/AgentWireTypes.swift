@@ -406,6 +406,12 @@ public struct Choice: Codable, Sendable, Equatable {
         self.message = message
         self.finish_reason = finish_reason
     }
+
+    /// Whether the output limit stopped the model before it was done, as OpenAI or Anthropic puts it.
+    var isCutOff: Bool { finish_reason == "length" || finish_reason == "max_tokens" }
+
+    /// Whether the provider withheld the reply, so asking again would get the same answer.
+    var isFiltered: Bool { finish_reason == "content_filter" || finish_reason == "refusal" }
 }
 
 public struct ChatCompletionResponse: Codable, Sendable, Equatable {

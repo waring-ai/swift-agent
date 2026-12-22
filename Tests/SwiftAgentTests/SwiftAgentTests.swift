@@ -336,7 +336,7 @@ final class SwiftAgentTests: XCTestCase {
 
         XCTAssertEqual(AgentLoopError.cancelled.description, "Cancelled.")
         XCTAssertEqual(AgentLoopError.budgetExceeded("Cap hit").description, "Cap hit")
-        XCTAssertEqual(AgentLoopError.emptyResponse.description, "The model returned no response choices.")
+        XCTAssertEqual(AgentLoopError.emptyResponse.description, "The model returned an empty response.")
 
         let trace = ToolCallTrace(name: "t", argsSummary: "a", resultSummary: "r", ms: "0.1s")
         XCTAssertEqual(trace.name, "t")

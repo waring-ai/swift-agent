@@ -39,8 +39,9 @@ AgentChatView(session: chat, suggestions: ["What changed this week?"])
 
 The view shows the agent's tool calls as they run, collapsed under one line between messages, and renders its
 Markdown and code blocks. It keeps the newest message in view unless the person has scrolled up to read, and then offers
-a button back to it. While a turn runs, the send button stops it. A turn that fails or is stopped leaves the
-conversation as it was and keeps the prompt, with **Retry** and **Edit** under it. Earlier messages stay visible after
+a button back to it. While a turn runs, the send button stops it. A turn that fails or is stopped keeps
+the prompt, with **Retry** and **Edit** under it. If its tools had already run, the conversation keeps what they did and
+**Retry** carries on from there; otherwise it stays as it was. Earlier messages stay visible after
 compaction, with a marker where the agent sees a summary instead. `session.context` is the conversation to save or
 pass on; `reset(to:)` restores one. Pass `llm: inspector.recording(client)` to inspect the same agent live.
 
@@ -233,6 +234,32 @@ Keep a separate `AgentContext` for each agent conversation. Pass the returned
 Calling `AgentLoop.compact(context:...)` explicitly marks older entries inactive
 while keeping them searchable. For plain-message callers, `canonicalMessages`
 retains the transcript and `requestMessages` contains the recent window.
+
+### When a turn fails
+
+`runConversationalTurn` throws when the endpoint fails, a budget runs out or the turn is cancelled, and a throwing turn
+returns no context. Keep the latest `onContextUpdate` so that the agent remembers what its tools already did, and run a
+turn with an empty `userContent` to carry on from it:
+
+```swift
+let observer = AgentLoopObserver(onContextUpdate: { await store.save($0) })   // after each round of tool calls
+
+// After a failure:
+let result = try await AgentLoop.runConversationalTurn(context: await store.latest, userContent: [], /* … */)
+```
+
+A tool call the turn was cancelled during is answered with an `ERROR` result saying that it may have taken effect.
+`AgentChatSession` does all of this for its **Retry**.
+
+The loop handles these itself:
+
+| What happens | What the turn does |
+| --- | --- |
+| The output limit cuts a reply off (`finish_reason` is `length` or `max_tokens`) | Asks the model to go on, up to 3 times. `reply` is the whole text. |
+| A reply has neither text nor tool calls | Asks again, up to 2 times. If it is still empty, throws `emptyResponse`, or returns the empty reply when tools ran. |
+| Compaction fails, or its summary is empty or cut off | Goes on with the history it had, reports `onCompactionFailure`, and tries again after 5 rounds. |
+
+`AgentLoop.compact`, which a host calls itself, still throws when the summary request fails.
 
 ### Images and files from tools
 

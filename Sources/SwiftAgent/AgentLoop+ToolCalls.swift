@@ -75,7 +75,8 @@ extension AgentLoop {
         }
     }
 
-    /// Runs a round's tool calls and returns what each returned, in the order of `calls`.
+    /// Runs a round's tool calls and adds what each returned to `outcomes`, in the order of `calls`. When the turn is
+    /// cancelled partway, `outcomes` holds those of the batches that finished.
     ///
     /// With `maxConcurrent` at 1 the calls run one after another. Above 1, each run of consecutive read-only calls
     /// runs with up to `maxConcurrent` in flight; any other call waits for the calls before it and runs alone. A tool
@@ -84,10 +85,9 @@ extension AgentLoop {
         _ calls: [ToolCall],
         in round: ToolRound,
         withdrawn: inout Set<String>,
-        maxConcurrent: Int
-    ) async throws -> [ToolCallOutcome] {
-        var outcomes: [ToolCallOutcome] = []
-        outcomes.reserveCapacity(calls.count)
+        maxConcurrent: Int,
+        into outcomes: inout [ToolCallOutcome]
+    ) async throws {
         for batch in batches(of: calls, readOnlyNames: round.readOnlyNames, maxConcurrent: maxConcurrent) {
             if Task.isCancelled { throw AgentLoopError.cancelled }
             let pending = calls[batch].map(PendingToolCall.init)
@@ -97,7 +97,6 @@ extension AgentLoop {
             }
             outcomes.append(contentsOf: batchOutcomes)
         }
-        return outcomes
     }
 
     /// Splits `calls` into the groups that may run together: each run of consecutive read-only calls, and every

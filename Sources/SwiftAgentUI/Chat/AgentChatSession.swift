@@ -14,14 +14,16 @@ import SwiftAgent
 
 /// One agent conversation that a chat view sends messages into and follows.
 ///
-/// A turn that fails or is stopped leaves the conversation as it was before the turn, and keeps its prompt in
-/// `pendingPrompt` so the person can retry it or take it back to edit.
+/// A turn that fails or is stopped keeps its prompt in `pendingPrompt` so the person can retry it or take it back to
+/// edit. If its tools had already run, the conversation keeps the prompt and what they did, and a retry carries on from
+/// there rather than running them again. Otherwise the conversation stays as it was before the turn.
 @MainActor
 public final class AgentChatSession: ObservableObject {
     // MARK: - Nested types
 
     /// Runs one turn: the conversation so far and the person's prompt in, the turn's result out. Pass `observer` to
-    /// the agent loop so the session can follow tool calls and spend.
+    /// the agent loop so the session can follow tool calls and spend, and keep the work of a turn that fails. The prompt
+    /// is empty when a retry carries on from that work; the agent loop then adds no message.
     public typealias Turn = @Sendable (
         _ context: AgentContext,
         _ prompt: [ChatContentPart],
@@ -41,7 +43,7 @@ public final class AgentChatSession: ObservableObject {
 
     // MARK: - Properties
 
-    /// The conversation, as of the last turn that finished.
+    /// The conversation, as of the last turn that finished, or as far as a turn that failed or was stopped got.
     @Published public private(set) var context: AgentContext
     @Published public private(set) var status: Status = .idle
     /// The prompt of the running turn, or of the turn that failed or was stopped, until it is retried or discarded.
@@ -58,6 +60,12 @@ public final class AgentChatSession: ObservableObject {
     private var task: Task<Void, Never>?
     /// Counts turns, so a stopped turn that finishes late changes nothing.
     private var generation = 0
+    /// The conversation as far as the running turn has got, once its tools have run.
+    private var progress: AgentContext?
+    /// Whether `context` already holds `pendingPrompt`, with work done for it.
+    private var isPendingPromptInContext = false
+    /// The turn just stopped, which may still report what its tools did until another turn starts.
+    private var stoppedGeneration: Int?
 
     // MARK: - Init
 
@@ -106,7 +114,7 @@ public final class AgentChatSession: ObservableObject {
     /// The conversation as chat items, with the pending prompt and the running turn's tool calls after it.
     public var timeline: [ChatTimelineItem] {
         var items = ChatTimelineItem.items(in: context)
-        if let pendingPrompt {
+        if let pendingPrompt, !isPendingPromptInContext {
             let text = pendingPrompt.compactMap(\.text).joined(separator: "\n")
             let attachments = pendingPrompt.compactMap(\.attachment)
             items.append(ChatTimelineItem(id: "pending.prompt", content: .user(text: text, attachments: attachments)))
@@ -136,27 +144,31 @@ public final class AgentChatSession: ObservableObject {
         return true
     }
 
-    /// Sends the prompt of the turn that failed or was stopped again.
+    /// Tries the turn that failed or was stopped again, carrying on from any work its tools did.
     public func retry() {
         guard !isWorking, let pendingPrompt else { return }
-        run(pendingPrompt)
+        run(isPendingPromptInContext ? [] : pendingPrompt)
     }
 
-    /// Forgets the prompt of the turn that failed or was stopped, returning it so a composer can offer it to edit.
+    /// Forgets the prompt of the turn that failed or was stopped, returning it so a composer can offer it to edit. Work
+    /// its tools did stays in the conversation.
     @discardableResult
     public func discardPendingPrompt() -> [ChatContentPart]? {
         guard !isWorking else { return nil }
         let prompt = pendingPrompt
         pendingPrompt = nil
+        isPendingPromptInContext = false
         status = .idle
         return prompt
     }
 
-    /// Stops the running turn. The conversation stays as it was before the turn.
+    /// Stops the running turn. The conversation keeps what its tools have done.
     public func stop() {
         guard isWorking else { return }
+        stoppedGeneration = generation
         generation += 1
         task?.cancel()
+        keepProgress()
         activeSteps = []
         status = .stopped
     }
@@ -164,8 +176,10 @@ public final class AgentChatSession: ObservableObject {
     /// Replaces the conversation, stopping any running turn, to start over or to restore a saved one.
     public func reset(to context: AgentContext = AgentContext()) {
         stop()
+        stoppedGeneration = nil
         self.context = context
         pendingPrompt = nil
+        isPendingPromptInContext = false
         activeSteps = []
         spend = .zero
         status = .idle
@@ -178,13 +192,19 @@ public final class AgentChatSession: ObservableObject {
 
     // MARK: - Running
 
+    /// Runs a turn with `prompt`, or one that carries on from the pending prompt's work when it is empty.
     private func run(_ prompt: [ChatContentPart]) {
         generation += 1
+        stoppedGeneration = nil
+        progress = nil
         let current = generation
         let context = self.context
         let turn = self.turn
         let observer = makeObserver(generation: current)
-        pendingPrompt = prompt
+        if !prompt.isEmpty {
+            pendingPrompt = prompt
+            isPendingPromptInContext = false
+        }
         activeSteps = []
         status = .working
         task = Task { [weak self] in
@@ -200,13 +220,16 @@ public final class AgentChatSession: ObservableObject {
     private func finish(_ turn: Int, with result: AgentTurnResult) {
         guard turn == generation else { return }
         context = result.context
+        progress = nil
         pendingPrompt = nil
+        isPendingPromptInContext = false
         activeSteps = []
         status = .idle
     }
 
     private func fail(_ turn: Int, with error: any Error) {
         guard turn == generation else { return }
+        keepProgress()
         activeSteps = []
         if error is CancellationError {
             status = .stopped
@@ -215,6 +238,14 @@ public final class AgentChatSession: ObservableObject {
         } else {
             status = .failed((error as? LocalizedError)?.errorDescription ?? String(describing: error))
         }
+    }
+
+    /// Takes on what the turn that just ended did before it failed or was stopped, if its tools ran.
+    private func keepProgress() {
+        guard let progress else { return }
+        context = progress
+        self.progress = nil
+        isPendingPromptInContext = pendingPrompt != nil
     }
 
     // MARK: - Observing
@@ -230,12 +261,21 @@ public final class AgentChatSession: ObservableObject {
             },
             onToolCallStarted: { [weak self] start in
                 await self?.toolStarted(start, generation: generation)
+            },
+            onContextUpdate: { [weak self] context in
+                await self?.contextUpdated(context, generation: generation)
             }
         )
     }
 
     private func record(_ delta: Spend) {
         spend += delta
+    }
+
+    private func contextUpdated(_ context: AgentContext, generation: Int) {
+        guard generation == self.generation || generation == stoppedGeneration else { return }
+        progress = context
+        if generation == stoppedGeneration { keepProgress() }
     }
 
     private func toolStarted(_ start: ToolCallStart, generation: Int) {

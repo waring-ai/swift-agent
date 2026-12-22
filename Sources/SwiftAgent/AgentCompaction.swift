@@ -673,7 +673,8 @@ public struct LLMSummaryCompactor: AgentContextCompactor, Codable, Sendable, Equ
 
     /// Summarizes `messages` from the last checkpoint (or after the initial user message) up to
     /// `sliceEndExclusive` into a single checkpoint. Returns `messages` unchanged when there is
-    /// nothing to fold or the summarizer returns nothing.
+    /// nothing to fold or the summarizer returns nothing usable: no text, a summary the output limit or a filter
+    /// stopped, or tool calls. Folding history into part of a summary would lose the rest of it.
     private func fold(
         _ messages: [ChatMessage],
         lastCheckpointIndex: Int?,
@@ -769,10 +770,12 @@ public struct LLMSummaryCompactor: AgentContextCompactor, Codable, Sendable, Equ
 
         let response = try await llm.complete(summaryRequest, connection: connection)
         let summarySpend = Pricing.spend(model: summaryModel, usage: response.usage, prices: connection.prices)
-        let summaryBody = (response.choices.first?.message.content ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let choice = response.choices.first
+        let summaryBody = (choice?.message.content ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
 
-        guard !summaryBody.isEmpty else {
+        guard let choice, !summaryBody.isEmpty, !choice.isCutOff, !choice.isFiltered,
+              (choice.message.tool_calls ?? []).isEmpty
+        else {
             return AgentCompactionResult(
                 canonicalMessages: messages,
                 requestMessages: messages,
@@ -1150,7 +1153,9 @@ public enum AgentCompactionStrategy: AgentContextCompactor, Codable, Sendable, E
         switch self {
         case .searchableHistory(let tailTurns):
             var remaining = max(1, tailTurns)
-            for index in messages.indices.reversed() where messages[index].role == "user" {
+            // The notice that continues a cut-off reply is part of its turn, not the start of one.
+            for index in messages.indices.reversed() where messages[index].role == "user"
+                && messages[index].content != AgentContext.continuationNotice {
                 remaining -= 1
                 if remaining == 0 { return Array(messages[index...]) }
             }

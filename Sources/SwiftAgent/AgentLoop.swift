@@ -17,7 +17,7 @@ public enum AgentLoopError: Error, Sendable, CustomStringConvertible {
         switch self {
         case .cancelled: return "Cancelled."
         case .budgetExceeded(let reason): return reason
-        case .emptyResponse: return "The model returned no response choices."
+        case .emptyResponse: return "The model returned an empty response."
         }
     }
 }
@@ -37,19 +37,31 @@ public struct AgentLoopObserver: Sendable {
     public var onToolCallComplete: (@Sendable (ToolCallTrace) async -> Void)?
     /// Called as each tool call starts, after `onToolCallStart`, with the id its trace will carry.
     public var onToolCallStarted: (@Sendable (ToolCallStart) async -> Void)?
+    /// Called with the conversation so far, the turn's prompt included, whenever the turn has done work worth keeping:
+    /// after each round of tool calls, when a turn is cancelled during one, and when a reply is cut off and will be
+    /// continued. A turn that throws returns no context, so keep the latest one to remember what its tools already
+    /// did. To carry on from it, run a turn over it with an empty `userContent`.
+    public var onContextUpdate: (@Sendable (AgentContext) async -> Void)?
+    /// Called with the reason when compaction fails or achieves nothing during a turn. The turn goes on with the
+    /// history it had, and compaction is tried again some rounds later.
+    public var onCompactionFailure: (@Sendable (String) async -> Void)?
 
     public init(
         checkBudget: (@Sendable () async -> String?)? = nil,
         onSpend: (@Sendable (Spend) async -> String?)? = nil,
         onToolCallStart: (@Sendable (String, JSONValue) async -> Void)? = nil,
         onToolCallComplete: (@Sendable (ToolCallTrace) async -> Void)? = nil,
-        onToolCallStarted: (@Sendable (ToolCallStart) async -> Void)? = nil
+        onToolCallStarted: (@Sendable (ToolCallStart) async -> Void)? = nil,
+        onContextUpdate: (@Sendable (AgentContext) async -> Void)? = nil,
+        onCompactionFailure: (@Sendable (String) async -> Void)? = nil
     ) {
         self.checkBudget = checkBudget
         self.onSpend = onSpend
         self.onToolCallStart = onToolCallStart
         self.onToolCallComplete = onToolCallComplete
         self.onToolCallStarted = onToolCallStarted
+        self.onContextUpdate = onContextUpdate
+        self.onCompactionFailure = onCompactionFailure
     }
 }
 
@@ -99,6 +111,12 @@ public struct AgentContextCompactionResult: Sendable {
 public enum AgentLoop {
     /// Safety cap when an endpoint neither reports cost nor has a configured price row.
     public static let blindIterationCeiling = 60
+    /// How many times a turn asks the model to go on with a reply its output limit cut off.
+    static let maxReplyContinuations = 3
+    /// How many times in a row a turn asks again after a reply with neither text nor tool calls.
+    static let maxEmptyReplyRetries = 2
+    /// How many rounds a turn waits after compaction failed or achieved nothing before paying for it again.
+    static let compactionPauseRounds = 5
 
     /// Runs a conversational turn against `provider`, dynamically refreshing
     /// the system prompt, skills, and tool definitions before each LLM completion
@@ -155,6 +173,10 @@ public enum AgentLoop {
     /// Runs a conversational turn whose prompt is `userContent`, so it can carry
     /// images and files as well as text. Otherwise as
     /// `runConversationalTurn(context:userPrompt:...)`.
+    ///
+    /// With an empty `userContent`, the turn carries on a conversation that
+    /// still awaits a reply, such as the last one a failed turn gave
+    /// `AgentLoopObserver.onContextUpdate`, without adding a message to it.
     public static func runConversationalTurn(
         context: AgentContext,
         userContent: [ChatContentPart],
@@ -174,8 +196,7 @@ public enum AgentLoop {
         let turnID = UUID().uuidString
 
         var conversation = context
-        conversation.answerPendingToolCalls()
-        conversation.append(ChatMessage(role: "user", parts: userContent), turnID: turnID, round: 1)
+        conversation.beginTurn(with: userContent, turnID: turnID)
 
         var spend = Spend.zero
         var turnSpend = Spend.zero
@@ -184,6 +205,12 @@ public enum AgentLoop {
         var lastPromptTokens: Int? = nil
         /// Tools whose provider reported them gone; left out of later rounds' definitions.
         var withdrawn: Set<String> = []
+        /// The reply so far, when the output limit has cut it off.
+        var partialReply = ""
+        var continuations = 0
+        var emptyReplies = 0
+        /// The last round to go without compaction, after an attempt that failed.
+        var compactionPausedThrough = 0
 
         while true {
             if Task.isCancelled { throw AgentLoopError.cancelled }
@@ -224,15 +251,28 @@ public enum AgentLoop {
                     entries: []
                 )
             )
-            let compactionResult = try await compaction.prepareTurn(
-                messages: priorHistory,
-                model: model,
-                connection: connection,
-                llm: AttributingLLMClient(base: llm, metadata: AgentRequestMetadata(
-                    agent: agent, turnID: turnID, round: iterations, purpose: .compaction
-                )),
-                turnContext: turnContext
-            )
+            let compactionResult: AgentCompactionResult
+            if iterations <= compactionPausedThrough {
+                compactionResult = projection(of: priorHistory, by: compaction)
+            } else {
+                do {
+                    compactionResult = try await compaction.prepareTurn(
+                        messages: priorHistory,
+                        model: model,
+                        connection: connection,
+                        llm: AttributingLLMClient(base: llm, metadata: AgentRequestMetadata(
+                            agent: agent, turnID: turnID, round: iterations, purpose: .compaction
+                        )),
+                        turnContext: turnContext
+                    )
+                } catch {
+                    if Task.isCancelled || error is CancellationError || error is AgentLoopError { throw error }
+                    // The turn can go on without compaction; losing it over a summary would lose its work too.
+                    compactionPausedThrough = iterations + compactionPauseRounds
+                    await observer.onCompactionFailure?("Compaction failed: \(error)")
+                    compactionResult = projection(of: priorHistory, by: compaction)
+                }
+            }
             if compactionResult.canonicalMessages != priorHistory {
                 lastPromptTokens = nil
             }
@@ -241,6 +281,11 @@ public enum AgentLoop {
                 spend += compactionResult.spend
                 if let reason = await observer.onSpend?(compactionResult.spend) {
                     throw AgentLoopError.budgetExceeded(reason)
+                }
+                if compactionResult.canonicalMessages == priorHistory,
+                   compactionResult.requestMessages == compaction.compact(priorHistory) {
+                    compactionPausedThrough = iterations + compactionPauseRounds
+                    await observer.onCompactionFailure?("Compaction returned no usable summary.")
                 }
             }
 
@@ -279,39 +324,67 @@ public enum AgentLoop {
                     turnID: turnID,
                     round: iterations
                 )
-                let outcomes = try await runToolCalls(
-                    calls,
-                    in: ToolRound(
-                        provider: provider,
-                        tools: toolDefs,
-                        skills: skills,
-                        skillTool: skillTool,
-                        history: compaction.usesSearchableHistory
-                            ? ContextHistoryTools(entries: conversation.entries.dropLast()) : nil,
-                        loadedSkillIDs: AgentSkillTool.loadedSkillIDs(in: compactionResult.requestMessages),
-                        observer: observer
-                    ),
-                    withdrawn: &withdrawn,
-                    maxConcurrent: maxConcurrentToolCalls
-                )
-                for (call, outcome) in zip(calls, outcomes) {
-                    traces.append(outcome.trace)
-                    conversation.append(
-                        ChatMessage(
-                            role: "tool",
-                            parts: outcome.result.messageParts,
-                            tool_call_id: call.id,
-                            name: call.function.name
+                emptyReplies = 0
+                var outcomes: [ToolCallOutcome] = []
+                do {
+                    try await runToolCalls(
+                        calls,
+                        in: ToolRound(
+                            provider: provider,
+                            tools: toolDefs,
+                            skills: skills,
+                            skillTool: skillTool,
+                            history: compaction.usesSearchableHistory
+                                ? ContextHistoryTools(entries: conversation.entries.dropLast()) : nil,
+                            loadedSkillIDs: AgentSkillTool.loadedSkillIDs(in: compactionResult.requestMessages),
+                            observer: observer
                         ),
-                        turnID: turnID,
-                        round: iterations
+                        withdrawn: &withdrawn,
+                        maxConcurrent: maxConcurrentToolCalls,
+                        into: &outcomes
                     )
+                } catch {
+                    // Only cancellation gets here. The calls that finished did their work, so the host is told of them.
+                    conversation.append(outcomes, answering: calls, turnID: turnID, round: iterations)
+                    conversation.answerPendingToolCalls(with: AgentContext.interruptedToolResult)
+                    await observer.onContextUpdate?(conversation)
+                    throw error
                 }
+                traces.append(contentsOf: outcomes.map(\.trace))
+                conversation.append(outcomes, answering: calls, turnID: turnID, round: iterations)
+                await observer.onContextUpdate?(conversation)
                 continue
             }
 
-            let reply = (message.content ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            conversation.append(ChatMessage(role: "assistant", content: reply), turnID: turnID, round: iterations)
+            // Asking again takes a round, so a turn on its last one returns what it has.
+            let nextCeiling = ceiling ?? (turnSpend.flyingBlind ? Self.blindIterationCeiling : .max)
+            let hasRoundsLeft = iterations < nextCeiling
+            let text = message.content ?? ""
+            let isEmpty = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+            if isEmpty, hasRoundsLeft, !choice.isFiltered {
+                if emptyReplies < maxEmptyReplyRetries {
+                    emptyReplies += 1
+                    continue
+                }
+                // After tool calls, silence can be the model's way of finishing; before any, nothing was done.
+                if traces.isEmpty, partialReply.isEmpty { throw AgentLoopError.emptyResponse }
+            }
+            if !isEmpty, hasRoundsLeft, choice.isCutOff, continuations < maxReplyContinuations {
+                emptyReplies = 0
+                continuations += 1
+                partialReply += text
+                conversation.appendCutOffReply(text, turnID: turnID, round: iterations)
+                await observer.onContextUpdate?(conversation)
+                continue
+            }
+
+            let reply = (partialReply + text).trimmingCharacters(in: .whitespacesAndNewlines)
+            if partialReply.isEmpty {
+                conversation.append(ChatMessage(role: "assistant", content: reply), turnID: turnID, round: iterations)
+            } else if !isEmpty {
+                conversation.append(ChatMessage(role: "assistant", content: text), turnID: turnID, round: iterations)
+            }
             let totalDuration = formatDuration(start.duration(to: clock.now))
             return AgentTurnResult(
                 reply: reply,
@@ -374,8 +447,7 @@ public enum AgentLoop {
     ) async -> ChatCompletionRequest {
         let turnID = UUID().uuidString
         var conversation = context
-        conversation.answerPendingToolCalls()
-        conversation.append(ChatMessage(role: "user", parts: userContent), turnID: turnID, round: 1)
+        conversation.beginTurn(with: userContent, turnID: turnID)
         let round = await composeRound(provider: provider, compaction: compaction)
         conversation.sections = round.sections
         conversation.separator = round.separator
@@ -394,6 +466,14 @@ public enum AgentLoop {
     }
 
     // MARK: - Rounds
+
+    /// `history` as `compaction` sends it without calling the model: nothing folded, older results still masked.
+    private static func projection(
+        of history: [ChatMessage],
+        by compaction: any AgentContextCompactor
+    ) -> AgentCompactionResult {
+        AgentCompactionResult(canonicalMessages: history, requestMessages: compaction.compact(history))
+    }
 
     /// What a round sends besides the conversation: the provider's prompt with
     /// the skills catalogue, and its tools with the skill loader.
