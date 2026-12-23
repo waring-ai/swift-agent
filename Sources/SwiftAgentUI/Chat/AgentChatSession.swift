@@ -83,7 +83,7 @@ public final class AgentChatSession: ObservableObject {
         connection: LLMSnapshot,
         llm: any AgentLLMClient,
         provider: any AgentToolProvider,
-        compaction: any AgentContextCompactor = AgentCompactionStrategy.none,
+        compaction: any AgentContextCompactor = AgentCompactionStrategy.archive(),
         maxConcurrentToolCalls: Int = 1,
         maxIterations: Int? = nil,
         temperature: Double = 0.2,

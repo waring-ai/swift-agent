@@ -216,6 +216,35 @@ AgentInspector(context: context)
 
 `ContextBreakdown(context:measure:)` and `ContextBreakdown(request:measure:)` give the same figures without UI.
 
+### Archive compaction (the default)
+
+`AgentCompactionStrategy.archive()` is the default for `AgentLoop` and `AgentChatSession`. It sends the whole
+conversation until the messages reach about 250,000 estimated tokens (UTF-8 bytes / 4; the system prompt and tool
+definitions don't count). Then it replaces old tool results with pointers in one batch:
+
+```text
+[Archived read_record result, call c12, 8231 characters. Read it with read_context_history {"id": "c12"}. It starts: …]
+```
+
+The latest three tool-calling rounds stay whole, and so does any result the agent hasn't replied after yet, until the
+conversation is half as large again as the threshold. A batch only goes when it frees at least half the conversation,
+because rewriting earlier messages costs the provider's prompt cache. Which results are archived is worked out from
+the messages alone, so every later request repeats the same pointers until the next batch. Results with images or
+files stay whole.
+
+When pointers alone no longer keep the conversation under the threshold, the turn's own model summarizes all but the
+last three rounds within the conversation, so the provider serves the history from its prompt cache. The summary keeps
+the call IDs of archived results that still matter.
+
+Once anything is archived or summarized, requests add `search_context_history` (one `query` or several `terms`) and
+`read_context_history` (by entry number, or by an archived result's call `id`), and a system prompt section telling
+the agent to read details back rather than trust its notes. A conversation that never grows that large is sent exactly
+as with `.none`. Nothing is deleted: the originals stay in the context's entries, and the history tools read them.
+
+```swift
+compaction: AgentCompactionStrategy.archive(tokenThreshold: 120_000, tailTurns: 5)
+```
+
 ### Searchable history compaction
 
 Pass `compaction: AgentCompactionStrategy.searchableHistory(tailTurns: 3)` to

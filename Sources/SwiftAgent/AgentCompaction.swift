@@ -110,6 +110,21 @@ public extension AgentContextCompactor {
         return false
     }
 
+    /// Whether a request that sends `projection`, with `canonical` behind it, offers the history tools along with
+    /// the archive guidance: once the archive strategy has archived or summarized anything, so a conversation that
+    /// never grows that large is sent exactly as without it.
+    internal func offersArchive(projection: [ChatMessage], canonical: [ChatMessage]) -> Bool {
+        let isArchive: Bool
+        if case .archive = self as? AgentCompactionStrategy {
+            isArchive = true
+        } else {
+            isArchive = self is ArchiveCompactor
+        }
+        guard isArchive else { return false }
+        return projection.contains(where: ArchiveCompactor.isPointer)
+            || canonical.contains(where: LLMSummaryCompactor.isCheckpoint)
+    }
+
     func prepareTurn(
         messages: [ChatMessage],
         model: String,
@@ -523,11 +538,11 @@ public struct LLMSummaryCompactor: AgentContextCompactor, Codable, Sendable, Equ
             connection: connection,
             llm: llm,
             turnContext: turnContext,
-            maskedBy: nil
+            projectedBy: nil
         )
     }
 
-    /// `prepareTurn` for a strategy whose requests send observations masked by `masking`, so an in-conversation
+    /// `prepareTurn` for a strategy whose requests send messages as `projection` rewrites them, so an in-conversation
     /// summary sends the prefix as the turn did.
     func prepareTurn(
         messages: [ChatMessage],
@@ -535,7 +550,7 @@ public struct LLMSummaryCompactor: AgentContextCompactor, Codable, Sendable, Equ
         connection: LLMSnapshot,
         llm: any AgentLLMClient,
         turnContext: AgentCompactionContext,
-        maskedBy masking: ObservationMaskingConfig?
+        projectedBy projection: (any AgentContextCompactor)?
     ) async throws -> AgentCompactionResult {
         guard !messages.isEmpty else {
             return AgentCompactionResult(canonicalMessages: [], requestMessages: [], spend: .zero)
@@ -599,7 +614,7 @@ public struct LLMSummaryCompactor: AgentContextCompactor, Codable, Sendable, Equ
             connection: connection,
             llm: llm,
             turnContext: turnContext,
-            maskedBy: masking
+            projectedBy: projection
         )
     }
 
@@ -631,18 +646,18 @@ public struct LLMSummaryCompactor: AgentContextCompactor, Codable, Sendable, Equ
             connection: connection,
             llm: llm,
             turnContext: turnContext,
-            maskedBy: nil
+            projectedBy: nil
         )
     }
 
-    /// `compactNow` for a strategy whose requests send observations masked by `masking`.
+    /// `compactNow` for a strategy whose requests send messages as `projection` rewrites them.
     func compactNow(
         messages: [ChatMessage],
         model: String,
         connection: LLMSnapshot,
         llm: any AgentLLMClient,
         turnContext: AgentCompactionContext,
-        maskedBy masking: ObservationMaskingConfig?
+        projectedBy projection: (any AgentContextCompactor)?
     ) async throws -> AgentCompactionResult {
         let lastCheckpointIndex = messages.lastIndex(where: { Self.isCheckpoint($0) })
         // Fold through the end of the conversation, except trailing user prompts still awaiting a reply.
@@ -667,7 +682,7 @@ public struct LLMSummaryCompactor: AgentContextCompactor, Codable, Sendable, Equ
             connection: connection,
             llm: llm,
             turnContext: turnContext,
-            maskedBy: masking
+            projectedBy: projection
         )
     }
 
@@ -684,7 +699,7 @@ public struct LLMSummaryCompactor: AgentContextCompactor, Codable, Sendable, Equ
         connection: LLMSnapshot,
         llm: any AgentLLMClient,
         turnContext: AgentCompactionContext,
-        maskedBy masking: ObservationMaskingConfig?
+        projectedBy projection: (any AgentContextCompactor)?
     ) async throws -> AgentCompactionResult {
         // Preserve initial user message(s) at the very beginning of the conversation (`o_user`).
         let firstUserIndex = messages.firstIndex(where: { $0.role == "user" && !Self.isCheckpoint($0) })
@@ -739,8 +754,9 @@ public struct LLMSummaryCompactor: AgentContextCompactor, Codable, Sendable, Equ
         let summaryRequest: ChatCompletionRequest
         var inConversationHistory: [ChatMessage]?
         if useInConversation {
-            // The prefix as the turn sent it: a strategy that masks observations in requests masks them here too.
-            let sent = masking.map { ObservationMaskingCompactor(config: $0).compact(prefix) } ?? prefix
+            // The prefix as the turn sent it: a strategy that rewrites messages in its requests rewrites them here too,
+            // as it did for the whole conversation, since projections keep one message for each.
+            let sent = projection.map { Array($0.compact(messages).prefix(sliceEndExclusive)) } ?? prefix
             let history = sent + [ChatMessage(
                 role: "user",
                 content: """
@@ -808,6 +824,11 @@ public struct LLMSummaryCompactor: AgentContextCompactor, Codable, Sendable, Equ
             newCanonical.append(contentsOf: messages[0..<sliceStart])
         }
         newCanonical.append(checkpointMessage)
+        // Folded partway through a turn, the question the agent is answering would only survive as the summary's
+        // retelling of it, and agents then answered with a handoff instead. It stays verbatim after the checkpoint.
+        if let question = Self.openQuestion(in: messages), (sliceStart..<sliceEndExclusive).contains(question) {
+            newCanonical.append(messages[question])
+        }
         if sliceEndExclusive < messages.count {
             newCanonical.append(contentsOf: messages[sliceEndExclusive..<messages.count])
         }
@@ -863,6 +884,15 @@ public struct LLMSummaryCompactor: AgentContextCompactor, Codable, Sendable, Equ
             usage: connection.requestProviderCost ? UsageRequest() : nil,
             metadata: metadata
         )
+    }
+
+    /// The index of the latest user message when its turn is still going: every reply since it calls tools.
+    static func openQuestion(in messages: [ChatMessage]) -> Int? {
+        guard let index = messages.lastIndex(where: {
+            $0.role == "user" && !isCheckpoint($0) && $0.content != AgentContext.continuationNotice
+        }) else { return nil }
+        let answered = messages[(index + 1)...].contains { $0.role == "assistant" && ($0.tool_calls ?? []).isEmpty }
+        return answered ? nil : index
     }
 
     public static func isCheckpoint(_ message: ChatMessage) -> Bool {
@@ -1036,7 +1066,7 @@ public struct HybridCompactor: AgentContextCompactor, Codable, Sendable, Equatab
             connection: connection,
             llm: llm,
             turnContext: turnContext,
-            maskedBy: config.masking
+            projectedBy: ObservationMaskingCompactor(config: config.masking)
         )
 
         // Step 2: Apply rolling-window Observation Masking to the resulting canonical messages for the request.
@@ -1078,7 +1108,7 @@ public struct HybridCompactor: AgentContextCompactor, Codable, Sendable, Equatab
             connection: connection,
             llm: llm,
             turnContext: turnContext,
-            maskedBy: config.masking
+            projectedBy: ObservationMaskingCompactor(config: config.masking)
         )
         return AgentCompactionResult(
             canonicalMessages: summaryResult.canonicalMessages,
@@ -1103,6 +1133,19 @@ public enum AgentCompactionStrategy: AgentContextCompactor, Codable, Sendable, E
     case llmSummary(LLMSummaryConfig)
     /// Hybrid strategy combining immediate Observation Masking (`W`) with deferred `LLM-Summary` (`N, M`).
     case hybrid(HybridCompactionConfig)
+    /// The default: sends everything until the conversation is large, then archives old tool results behind
+    /// pointers the agent can read back, and summarizes within the conversation once pointers no longer suffice.
+    case archive(ArchiveConfig)
+
+    /// Convenience factory for the archive strategy with default (`tokenThreshold = 250_000, tailTurns = 3`) or
+    /// custom parameters.
+    public static func archive(
+        tokenThreshold: Int = ArchiveConfig.defaultTokenThreshold,
+        tailTurns: Int = ArchiveConfig.defaultTailTurns,
+        summarizerModel: String? = nil
+    ) -> AgentCompactionStrategy {
+        .archive(ArchiveConfig(tokenThreshold: tokenThreshold, tailTurns: tailTurns, summarizerModel: summarizerModel))
+    }
 
     /// Convenience factory for Observation Masking with default or custom parameters.
     public static func observationMasking(
@@ -1199,6 +1242,8 @@ public enum AgentCompactionStrategy: AgentContextCompactor, Codable, Sendable, E
             return LLMSummaryCompactor(config: config).compact(messages)
         case .hybrid(let config):
             return HybridCompactor(config: config).compact(messages)
+        case .archive(let config):
+            return ArchiveCompactor(config: config).compact(messages)
         }
     }
 
@@ -1251,6 +1296,14 @@ public enum AgentCompactionStrategy: AgentContextCompactor, Codable, Sendable, E
                 llm: llm,
                 turnContext: turnContext
             )
+        case .archive(let config):
+            return try await ArchiveCompactor(config: config).prepareTurn(
+                messages: messages,
+                model: model,
+                connection: connection,
+                llm: llm,
+                turnContext: turnContext
+            )
         }
     }
 
@@ -1297,6 +1350,14 @@ public enum AgentCompactionStrategy: AgentContextCompactor, Codable, Sendable, E
             )
         case .hybrid(let config):
             return try await HybridCompactor(config: config).compactNow(
+                messages: messages,
+                model: model,
+                connection: connection,
+                llm: llm,
+                turnContext: turnContext
+            )
+        case .archive(let config):
+            return try await ArchiveCompactor(config: config).compactNow(
                 messages: messages,
                 model: model,
                 connection: connection,

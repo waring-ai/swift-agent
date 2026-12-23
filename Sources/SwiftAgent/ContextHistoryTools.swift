@@ -17,46 +17,72 @@ public struct ContextHistoryTools {
     static let definitions = [
         AgentToolDefinition(
             name: search,
-            description: "Search this conversation's full transcript for literal text, newest first. "
-                + "Returns entry numbers and excerpts. Pass before to continue with older entries.",
-            parameters: schema(["query": "string", "before": "integer"], required: "query"),
+            description: "Search this conversation's full transcript, archived and summarized entries included, for "
+                + "literal text, newest first. Returns entry numbers and excerpts. Pass terms to look up several "
+                + "identifiers at once; an entry matches if it contains any of them. Pass before to continue with "
+                + "older entries.",
+            parameters: schema([
+                "query": .object(["type": .string("string")]),
+                "terms": .object(["type": .string("array"), "items": .object(["type": .string("string")])]),
+                "before": .object(["type": .string("integer")])
+            ]),
             isReadOnly: true
         ),
         AgentToolDefinition(
             name: read,
-            description: "Read a transcript entry by number. Pass the returned offset to continue a long entry.",
-            parameters: schema(["entry": "integer", "offset": "integer"], required: "entry"),
+            description: "Read a transcript entry by its number, or an archived tool result by its call id. "
+                + "Pass the returned offset to continue a long entry.",
+            parameters: schema([
+                "entry": .object(["type": .string("integer")]),
+                "id": .object(["type": .string("string")]),
+                "offset": .object(["type": .string("integer")])
+            ]),
             isReadOnly: true
         )
     ]
 
-    private static func schema(_ fields: [String: String], required: String) -> JSONValue {
+    private static func schema(_ properties: [String: JSONValue]) -> JSONValue {
         .object([
             "type": .string("object"),
-            "properties": .object(fields.mapValues { .object(["type": .string($0)]) }),
-            "required": .array([.string(required)])
+            "properties": .object(properties)
         ])
     }
 
     func call(_ name: String, arguments: JSONValue) -> String {
         guard let fields = arguments.objectValue else { return "ERROR: Expected a JSON object." }
         if name == Self.search {
-            guard let query = fields["query"]?.stringValue,
-                  !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                return "ERROR: Supply a nonempty query."
+            var terms = fields["terms"]?.arrayValue?.compactMap(\.stringValue) ?? []
+            if let query = fields["query"]?.stringValue {
+                terms.append(query)
+            }
+            terms = terms.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            guard !terms.isEmpty else {
+                return "ERROR: Supply a nonempty query or terms."
             }
             guard case .int(let before) = fields["before"] ?? .int(entries.endIndex),
                   before >= entries.startIndex, before <= entries.endIndex else {
                 return "ERROR: Invalid before entry number."
             }
-            return excerpts(query: query, before: before)
+            return excerpts(terms: terms, before: before)
         }
 
+        if let id = fields["id"]?.stringValue {
+            guard let index = entries.indices.last(where: {
+                entries[$0].message.role == "tool" && entries[$0].message.tool_call_id == id
+            }) else {
+                return "ERROR: No tool result has call id \(id)."
+            }
+            return page(of: index, offset: fields["offset"])
+        }
         guard case .int(let index) = fields["entry"], entries.indices.contains(index) else {
             return "ERROR: Unknown entry number."
         }
+        return page(of: index, offset: fields["offset"])
+    }
+
+    private func page(of index: Int, offset: JSONValue?) -> String {
         let text = transcript(entries[index].message)
-        guard case .int(let offset) = fields["offset"] ?? .int(0), offset >= 0,
+        guard case .int(let offset) = offset ?? .int(0), offset >= 0,
               let start = text.index(text.startIndex, offsetBy: offset, limitedBy: text.endIndex) else {
             return "ERROR: Invalid character offset."
         }
@@ -79,6 +105,12 @@ public struct ContextHistoryTools {
 
     /// Lists up to eight numbered excerpts newest first. A literal query restricts the results to matching entries.
     public func excerpts(query: String? = nil, before: Int? = nil) -> String {
+        excerpts(terms: query.map { [$0] } ?? [], before: before)
+    }
+
+    /// Lists up to eight numbered excerpts newest first, of entries that contain any of `terms` literally, ignoring
+    /// case. No terms lists every entry.
+    public func excerpts(terms: [String], before: Int? = nil) -> String {
         let before = before ?? entries.endIndex
         guard before >= entries.startIndex, before <= entries.endIndex else { return "ERROR: Invalid before entry number." }
         var results: [String] = []
@@ -87,8 +119,9 @@ public struct ContextHistoryTools {
             let text = transcript(message)
             let scalars = text.unicodeScalars
             var start = scalars.startIndex
-            if let query {
-                guard let match = text.range(of: query, options: [.literal, .caseInsensitive]) else { continue }
+            if !terms.isEmpty {
+                let matches = terms.compactMap { text.range(of: $0, options: [.literal, .caseInsensitive]) }
+                guard let match = matches.min(by: { $0.lowerBound < $1.lowerBound }) else { continue }
                 start = scalars.index(match.lowerBound, offsetBy: -64, limitedBy: scalars.startIndex) ?? start
             }
             let excerpt = String(scalars[start...].prefix(240))

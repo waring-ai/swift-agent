@@ -19,6 +19,8 @@ extension AgentCompactionStrategy {
             return "Summary after \(config.accumulateTurns), keep \(config.tailTurns)"
         case .hybrid(let config):
             return "Hybrid, window \(config.masking.window)"
+        case .archive(let config):
+            return "Archive at \(config.tokenThreshold / 1000)K, keep \(config.tailTurns)"
         }
     }
 }

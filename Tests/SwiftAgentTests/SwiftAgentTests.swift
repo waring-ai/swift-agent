@@ -1294,6 +1294,8 @@ final class SwiftAgentTests: XCTestCase {
             history: [ChatMessage(role: "user", content: "Start"), checkpoint],
             userPrompt: "Go",
             model: "test-model",
+            // The archive strategy would add its guidance for the summary; this test is about the sections alone.
+            compaction: AgentCompactionStrategy.none,
             connection: LLMSnapshot(baseURL: "https://example.com", apiKey: "test"),
             llm: llm,
             provider: StaticAgentToolProvider(context: context, tools: [EchoTool()], skills: [skill]),

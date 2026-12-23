@@ -147,7 +147,7 @@ public enum AgentLoop {
         temperature: Double = 0.2,
         maxIterations: Int? = nil,
         maxConcurrentToolCalls: Int = 1,
-        compaction: any AgentContextCompactor = AgentCompactionStrategy.none,
+        compaction: any AgentContextCompactor = AgentCompactionStrategy.archive(),
         connection: LLMSnapshot,
         llm: any AgentLLMClient,
         provider: any AgentToolProvider,
@@ -184,7 +184,7 @@ public enum AgentLoop {
         temperature: Double = 0.2,
         maxIterations: Int? = nil,
         maxConcurrentToolCalls: Int = 1,
-        compaction: any AgentContextCompactor = AgentCompactionStrategy.none,
+        compaction: any AgentContextCompactor = AgentCompactionStrategy.archive(),
         connection: LLMSnapshot,
         llm: any AgentLLMClient,
         provider: any AgentToolProvider,
@@ -231,14 +231,18 @@ public enum AgentLoop {
             }
             iterations += 1
 
-            let round = await composeRound(provider: provider, compaction: compaction, withdrawn: withdrawn)
+            let priorHistory = conversation.history
+            var round = await composeRound(provider: provider, compaction: compaction, withdrawn: withdrawn)
+            // As the last request went, so an in-conversation summary repeats its prompt and tools.
+            if compaction.offersArchive(projection: compaction.compact(priorHistory), canonical: priorHistory) {
+                round.addArchive()
+            }
             conversation.sections = round.sections
             conversation.separator = round.separator
             let skills = round.skills
             let skillTool = round.skillTool
-            let toolDefs = round.tools
+            var toolDefs = round.tools
 
-            let priorHistory = conversation.history
             let renderedSystem = conversation.render()
             let turnContext = AgentCompactionContext(
                 lastPromptTokens: lastPromptTokens,
@@ -277,6 +281,14 @@ public enum AgentLoop {
                 lastPromptTokens = nil
             }
             conversation.applyCompaction(compactionResult.canonicalMessages, turnID: turnID, round: iterations)
+            if !round.offersArchive, compaction.offersArchive(
+                projection: compactionResult.requestMessages,
+                canonical: compactionResult.canonicalMessages
+            ) {
+                round.addArchive()
+                conversation.sections = round.sections
+                toolDefs = round.tools
+            }
             if !compactionResult.spend.isEmpty {
                 spend += compactionResult.spend
                 if let reason = await observer.onSpend?(compactionResult.spend) {
@@ -334,7 +346,7 @@ public enum AgentLoop {
                             tools: toolDefs,
                             skills: skills,
                             skillTool: skillTool,
-                            history: compaction.usesSearchableHistory
+                            history: compaction.usesSearchableHistory || round.offersArchive
                                 ? ContextHistoryTools(entries: conversation.entries.dropLast()) : nil,
                             loadedSkillIDs: AgentSkillTool.loadedSkillIDs(in: compactionResult.requestMessages),
                             observer: observer
@@ -407,7 +419,7 @@ public enum AgentLoop {
         temperature: Double = 0.2,
         maxIterations: Int? = nil,
         maxConcurrentToolCalls: Int = 1,
-        compaction: any AgentContextCompactor = AgentCompactionStrategy.none,
+        compaction: any AgentContextCompactor = AgentCompactionStrategy.archive(),
         connection: LLMSnapshot,
         llm: any AgentLLMClient,
         provider: any AgentToolProvider,
@@ -440,7 +452,7 @@ public enum AgentLoop {
         userContent: [ChatContentPart],
         model: String,
         temperature: Double = 0.2,
-        compaction: any AgentContextCompactor = AgentCompactionStrategy.none,
+        compaction: any AgentContextCompactor = AgentCompactionStrategy.archive(),
         connection: LLMSnapshot,
         provider: any AgentToolProvider,
         agent: AgentIdentity? = nil
@@ -448,12 +460,16 @@ public enum AgentLoop {
         let turnID = UUID().uuidString
         var conversation = context
         conversation.beginTurn(with: userContent, turnID: turnID)
-        let round = await composeRound(provider: provider, compaction: compaction)
+        var round = await composeRound(provider: provider, compaction: compaction)
+        let projection = compaction.compact(conversation.history)
+        if compaction.offersArchive(projection: projection, canonical: conversation.history) {
+            round.addArchive()
+        }
         conversation.sections = round.sections
         conversation.separator = round.separator
         return makeRequest(
             conversation: conversation,
-            projection: compaction.compact(conversation.history),
+            projection: projection,
             isHistorySuffix: compaction.usesSearchableHistory,
             tools: round.tools.map(\.chatTool),
             model: model,
@@ -483,6 +499,19 @@ public enum AgentLoop {
         var tools: [AgentToolDefinition]
         var skills: [AgentSkill]
         var skillTool: AgentSkillTool
+
+        /// Whether the round offers the archive's history tools and guidance.
+        var offersArchive: Bool {
+            sections.contains { $0.id == ArchiveCompactor.guidanceSection.id }
+        }
+
+        /// Adds the history tools and the guidance for reading archived results back.
+        mutating func addArchive() {
+            guard !offersArchive else { return }
+            sections.append(ArchiveCompactor.guidanceSection)
+            tools.removeAll { ContextHistoryTools.names.contains($0.name) }
+            tools.append(contentsOf: ContextHistoryTools.definitions)
+        }
     }
 
     static func composeRound(
@@ -613,7 +642,7 @@ public extension AgentLoop {
     static func compact(
         history: [ChatMessage],
         model: String,
-        compaction: any AgentContextCompactor = AgentCompactionStrategy.none,
+        compaction: any AgentContextCompactor = AgentCompactionStrategy.archive(),
         connection: LLMSnapshot,
         llm: any AgentLLMClient,
         provider: (any AgentToolProvider)? = nil,
@@ -626,7 +655,7 @@ public extension AgentLoop {
             llm: AttributingLLMClient(base: llm, metadata: AgentRequestMetadata(
                 agent: agent, turnID: UUID().uuidString, purpose: .compaction
             )),
-            turnContext: await compactionContext(prompt: nil, provider: provider)
+            turnContext: await compactionContext(prompt: nil, history: history, compaction: compaction, provider: provider)
         )
     }
 
@@ -641,7 +670,7 @@ public extension AgentLoop {
     static func compact(
         context: AgentContext,
         model: String,
-        compaction: any AgentContextCompactor = AgentCompactionStrategy.none,
+        compaction: any AgentContextCompactor = AgentCompactionStrategy.archive(),
         connection: LLMSnapshot,
         llm: any AgentLLMClient,
         provider: (any AgentToolProvider)? = nil,
@@ -655,7 +684,12 @@ public extension AgentLoop {
             llm: AttributingLLMClient(base: llm, metadata: AgentRequestMetadata(
                 agent: agent, turnID: turnID, purpose: .compaction
             )),
-            turnContext: await compactionContext(prompt: context, provider: provider)
+            turnContext: await compactionContext(
+                prompt: context,
+                history: context.history,
+                compaction: compaction,
+                provider: provider
+            )
         )
         var compacted = context
         if compaction.usesSearchableHistory {
@@ -675,10 +709,15 @@ public extension AgentLoop {
     /// provider, so the summary is a standalone transcript.
     private static func compactionContext(
         prompt: AgentContext?,
+        history: [ChatMessage],
+        compaction: any AgentContextCompactor,
         provider: (any AgentToolProvider)?
     ) async -> AgentCompactionContext {
         guard let provider else { return AgentCompactionContext() }
-        let round = await composeRound(provider: provider)
+        var round = await composeRound(provider: provider)
+        if compaction.offersArchive(projection: compaction.compact(history), canonical: history) {
+            round.addArchive()
+        }
         let sent = prompt.flatMap { $0.isEmpty ? nil : $0 }
         let sections = AgentContext(
             id: prompt?.id,
