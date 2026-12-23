@@ -109,8 +109,6 @@ public struct AgentContextCompactionResult: Sendable {
 }
 
 public enum AgentLoop {
-    /// Safety cap when an endpoint neither reports cost nor has a configured price row.
-    public static let blindIterationCeiling = 60
     /// How many times a turn asks the model to go on with a reply its output limit cut off.
     static let maxReplyContinuations = 3
     /// How many times in a row a turn asks again after a reply with neither text nor tool calls.
@@ -140,6 +138,11 @@ public enum AgentLoop {
     /// many in flight; any other call runs alone, after the calls before it.
     /// Results reach the conversation in the order the model made the calls
     /// either way. At 1, the default, calls run one at a time.
+    ///
+    /// `maxIterations` caps the turn's rounds, throwing `budgetExceeded` when
+    /// the model still wants another. Without it, the default, the turn runs
+    /// until the model is done, the observer reports the budget spent or the
+    /// task is cancelled.
     public static func runConversationalTurn(
         context: AgentContext,
         userPrompt: String,
@@ -199,7 +202,6 @@ public enum AgentLoop {
         conversation.beginTurn(with: userContent, turnID: turnID)
 
         var spend = Spend.zero
-        var turnSpend = Spend.zero
         var traces: [ToolCallTrace] = []
         var iterations = 0
         var lastPromptTokens: Int? = nil
@@ -217,14 +219,7 @@ public enum AgentLoop {
             if let reason = await observer.checkBudget?() {
                 throw AgentLoopError.budgetExceeded(reason)
             }
-            let hasBudgetObserver = observer.checkBudget != nil || observer.onSpend != nil
-            if turnSpend.flyingBlind && iterations >= (maxIterations ?? Self.blindIterationCeiling) {
-                throw AgentLoopError.budgetExceeded(
-                    "\(model) reported no cost and has no price set — stopped after \(iterations) tool calls."
-                )
-            }
-            let ceiling = maxIterations ?? (hasBudgetObserver ? nil : Self.blindIterationCeiling)
-            if let ceiling, iterations >= ceiling {
+            if let maxIterations, iterations >= maxIterations {
                 throw AgentLoopError.budgetExceeded(
                     "Stopped after \(iterations) rounds (iteration limit reached)."
                 )
@@ -320,7 +315,6 @@ public enum AgentLoop {
             }
             let delta = Pricing.spend(model: model, usage: response.usage, prices: connection.prices)
             spend += delta
-            turnSpend += delta
             if let reason = await observer.onSpend?(delta) {
                 throw AgentLoopError.budgetExceeded(reason)
             }
@@ -369,8 +363,7 @@ public enum AgentLoop {
             }
 
             // Asking again takes a round, so a turn on its last one returns what it has.
-            let nextCeiling = ceiling ?? (turnSpend.flyingBlind ? Self.blindIterationCeiling : .max)
-            let hasRoundsLeft = iterations < nextCeiling
+            let hasRoundsLeft = maxIterations.map { iterations < $0 } ?? true
             let text = message.content ?? ""
             let isEmpty = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 

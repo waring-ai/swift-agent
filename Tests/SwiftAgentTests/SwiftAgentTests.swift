@@ -688,22 +688,26 @@ final class SwiftAgentTests: XCTestCase {
             XCTAssertEqual(error.description, "Turn spend cap reached")
         }
 
-        // 5. Blind iteration ceiling -> budgetExceeded after 60 unpriced calls
-        do {
-            _ = try await AgentLoop.runConversationalTurn(
-                history: [],
-                userPrompt: "Loop forever",
-                model: "unpriced-model",
-                connection: conn,
-                llm: InfiniteToolLLMClient(),
-                provider: provider
-            )
-            XCTFail("Expected blindIterationCeiling budgetExceeded")
-        } catch let error as AgentLoopError {
-            XCTAssertTrue(error.description.contains("stopped after 60 tool calls"))
+        // 5. Without maxIterations a turn has no round limit, even when its model reports no cost
+        let rounds = (0..<150).map { index in
+            ChatCompletionResponse(choices: [Choice(message: ChatMessage(
+                role: "assistant",
+                tool_calls: [ToolCall(id: "c\(index)", function: FunctionCall(name: "echo", arguments: "{}"))]
+            ))])
         }
+        let reply = ChatCompletionResponse(choices: [Choice(message: ChatMessage(role: "assistant", content: "Done."))])
+        let long = try await AgentLoop.runConversationalTurn(
+            history: [],
+            userPrompt: "Take your time",
+            model: "unpriced-model",
+            connection: conn,
+            llm: ScriptedLLMClient(rounds + [reply]),
+            provider: provider
+        )
+        XCTAssertEqual(long.reply, "Done.")
+        XCTAssertEqual(long.toolCalls.count, 150)
 
-        // 5b. Priced compaction does not disable blindIterationCeiling when the turn model is unpriced
+        // 5b. maxIterations caps an unpriced turn that has a budget observer
         do {
             _ = try await AgentLoop.runConversationalTurn(
                 history: [],
@@ -716,12 +720,12 @@ final class SwiftAgentTests: XCTestCase {
                 provider: provider,
                 observer: AgentLoopObserver(onSpend: { _ in nil })
             )
-            XCTFail("Expected blindIterationCeiling budgetExceeded despite priced compaction")
+            XCTFail("Expected iteration limit budgetExceeded")
         } catch let error as AgentLoopError {
-            XCTAssertTrue(error.description.contains("stopped after 3 tool calls"))
+            XCTAssertTrue(error.description.contains("Stopped after 3 rounds"))
         }
 
-        // 5c. Priced model without a budget observer still stops at the iteration ceiling, and explicit maxIterations caps rounds
+        // 5c. maxIterations caps a priced turn without a budget observer
         do {
             _ = try await AgentLoop.runConversationalTurn(
                 history: [],
