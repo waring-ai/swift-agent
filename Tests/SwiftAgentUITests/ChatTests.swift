@@ -260,7 +260,86 @@ final class AgentChatSessionTests: XCTestCase {
         XCTAssertEqual(session.spend.usd, 0.5)
     }
 
+    // MARK: - Context usage
+
+    func testUsageIsKnownBeforeTheFirstTurnWhenTheCompactionIs() {
+        let compaction = AgentCompactionStrategy.archive(tokenThreshold: 100)
+        let context = AgentContext(history: [ChatMessage(role: "user", content: String(repeating: "x", count: 200))])
+        let session = AgentChatSession(context: context, compaction: compaction, turn: Self.reply("Hi."))
+        XCTAssertEqual(session.contextUsage?.percent, 50)
+
+        session.reset()
+        XCTAssertEqual(session.contextUsage?.percent, 0)
+        XCTAssertNil(AgentChatSession(context: context, turn: Self.reply("Hi.")).contextUsage)
+    }
+
+    func testUsageFollowsTheTurnWithoutTheSessionKnowingItsCompaction() async {
+        let holder = UsageHolder()
+        let session = AgentChatSession { context, prompt, observer in
+            await observer.onContextUsage?(Self.usage(40))
+            await holder.note()
+            await observer.onContextUsage?(Self.usage(60))
+            return try await Self.reply("Done.")(context, prompt, observer)
+        }
+        holder.session = session
+        session.send("Go")
+        await session.waitUntilIdle()
+
+        XCTAssertEqual(holder.seen, [40])
+        XCTAssertEqual(session.contextUsage?.percent, 60)
+    }
+
+    func testAFailedTurnGoesBackToTheUsageOfTheConversationItLeaves() async {
+        let attempts = Attempts()
+        let session = AgentChatSession { context, prompt, observer in
+            switch await attempts.next() {
+            case 1:
+                await observer.onContextUsage?(Self.usage(20))
+                return try await Self.reply("One.")(context, prompt, observer)
+            case 2:
+                await observer.onContextUsage?(Self.usage(30))
+                throw LLMError.api(503, "Overloaded")
+            default:
+                await observer.onContextUsage?(Self.usage(45))
+                await observer.onContextUpdate?(Self.afterOneTool(context, prompt))
+                await observer.onContextUsage?(Self.usage(50))
+                throw LLMError.api(503, "Overloaded")
+            }
+        }
+        session.send("First")
+        await session.waitUntilIdle()
+        XCTAssertEqual(session.contextUsage?.percent, 20)
+
+        session.send("Second")
+        await session.waitUntilIdle()
+        XCTAssertEqual(session.contextUsage?.percent, 20, "the failed turn left nothing in the conversation")
+
+        session.retry()
+        await session.waitUntilIdle()
+        XCTAssertEqual(session.contextUsage?.percent, 45, "its tools' work was kept")
+    }
+
+    func testAStoppedTurnsUsageCountsOnlyWithTheWorkItReports() async {
+        let session = AgentChatSession { context, prompt, observer in
+            try? await Task.sleep(for: .seconds(30))
+            await observer.onContextUsage?(Self.usage(70))
+            await observer.onContextUpdate?(Self.afterOneTool(context, prompt))
+            await observer.onContextUsage?(Self.usage(90))
+            throw CancellationError()
+        }
+        session.send("Write it")
+        session.stop()
+        XCTAssertNil(session.contextUsage)
+        await session.waitUntilIdle()
+
+        XCTAssertEqual(session.contextUsage?.percent, 70)
+    }
+
     // MARK: - Helpers
+
+    nonisolated static func usage(_ percent: Int) -> ContextUsage {
+        ContextUsage(used: percent, limit: 100, unit: .tokens)
+    }
 
     /// `context` once a turn for `prompt` has run one tool.
     nonisolated static func afterOneTool(_ context: AgentContext, _ prompt: [ChatContentPart]) -> AgentContext {
@@ -290,6 +369,16 @@ private actor Attempts {
     func next() -> Int {
         count += 1
         return count
+    }
+}
+
+@MainActor
+private final class UsageHolder {
+    var session: AgentChatSession?
+    private(set) var seen: [Int?] = []
+
+    func note() {
+        seen.append(session?.contextUsage?.percent)
     }
 }
 

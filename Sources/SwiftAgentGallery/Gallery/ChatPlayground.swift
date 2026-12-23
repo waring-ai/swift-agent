@@ -20,6 +20,8 @@ final class ChatPlayground: ObservableObject {
         identity: AgentIdentity(id: "playground", name: "Parser assistant"),
         sections: [GalleryFixtures.roleSection, GalleryFixtures.memorySection(), GalleryFixtures.nowSection],
         tools: GalleryFixtures.repositoryTools,
+        // A small context, so a few questions fill it and the gauge can be seen to compact.
+        compaction: .archive(tokenThreshold: 600),
         maxConcurrentToolCalls: 4
     )
 
@@ -56,6 +58,7 @@ final class ChatPlayground: ObservableObject {
             connection: ScenarioRunner.connection,
             llm: store.recording(PlaygroundLLMClient(latency: latency)),
             provider: agent.provider,
+            compaction: agent.compaction,
             maxConcurrentToolCalls: agent.maxConcurrentToolCalls,
             agent: agent.identity
         )

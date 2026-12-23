@@ -15,6 +15,7 @@ import SwiftUI
 public struct AgentInspector: View {
     private let context: AgentContext
     private let exchanges: [RecordedExchange]
+    private let contextUsage: ContextUsage?
     private let tabs: [AgentInspectorTab]
 
     @Environment(\.contextMeasure) private var hostMeasure
@@ -22,15 +23,19 @@ public struct AgentInspector: View {
     @State private var chosenMeasure: ContextMeasure?
 
     /// `tabs` chooses which forms to offer, in order. The requests tab is left out when there are no
-    /// `exchanges`.
+    /// `exchanges`. `contextUsage` is how full `context` is, such as `compaction.contextUsage(of: context)`; without
+    /// it, the latest turn request in `exchanges` says how full it was then.
     public init(
         context: AgentContext,
         exchanges: [RecordedExchange] = [],
         tabs: [AgentInspectorTab] = AgentInspectorTab.allCases,
-        initialTab: AgentInspectorTab = .overview
+        initialTab: AgentInspectorTab = .overview,
+        contextUsage: ContextUsage? = nil
     ) {
         self.context = context
         self.exchanges = exchanges
+        self.contextUsage = contextUsage
+            ?? exchanges.last { $0.metadata?.conversation != nil && $0.metadata?.purpose == .turn }?.metadata?.contextUsage
         let offered = tabs.filter { $0 != .requests || !exchanges.isEmpty }
         self.tabs = offered.isEmpty ? [.overview] : offered
         _selection = State(initialValue: offered.contains(initialTab) ? initialTab : (offered.first ?? .overview))
@@ -61,6 +66,9 @@ public struct AgentInspector: View {
                 .fixedSize()
             }
             Spacer()
+            if let contextUsage {
+                ContextUsageGauge(contextUsage)
+            }
             Picker("Measure", selection: measureBinding) {
                 ForEach(measures, id: \.self) { measure in
                     Text(measure.unitName.capitalized).tag(measure)
@@ -77,7 +85,7 @@ public struct AgentInspector: View {
     private var content: some View {
         switch selection {
         case .overview:
-            ContextOverview(context: context)
+            ContextOverview(context: context, contextUsage: contextUsage)
         case .prompt:
             PromptSectionsView(context: context)
         case .conversation:
@@ -106,6 +114,10 @@ public struct AgentInspector: View {
 // MARK: - Previews
 
 #Preview("Inspector") {
-    AgentInspector(context: InspectorSamples.context, exchanges: InspectorSamples.exchanges)
+    AgentInspector(
+        context: InspectorSamples.context,
+        exchanges: InspectorSamples.exchanges,
+        contextUsage: InspectorSamples.contextUsage
+    )
         .frame(width: 1_000, height: 720)
 }

@@ -63,7 +63,10 @@ extension MockScenario {
     }()
 
     static let longSession: MockScenario = {
-        let agent = GalleryFixtures.researchAgent(identity: AgentIdentity(id: "long", name: "Long-running agent"))
+        let agent = GalleryFixtures.researchAgent(
+            identity: AgentIdentity(id: "long", name: "Long-running agent"),
+            compaction: .archive(tokenThreshold: 3_000)
+        )
         let paths = GalleryFixtures.files.keys.sorted()
         let steps = (1...16).map { turn -> MockStep in
             let path = paths[turn % paths.count]
@@ -78,7 +81,10 @@ extension MockScenario {
         return MockScenario(
             id: "basics.long-session",
             title: "Long session",
-            summary: "Sixteen turns with tool calls and no compaction, for scrolling, filtering and the size of a growing context.",
+            summary: """
+                Sixteen turns with tool calls that nearly fill a small context, for scrolling, filtering and seeing the \
+                gauge warn before compaction.
+                """,
             category: .basics,
             systemImage: "text.line.last.and.arrowtriangle.forward",
             steps: steps

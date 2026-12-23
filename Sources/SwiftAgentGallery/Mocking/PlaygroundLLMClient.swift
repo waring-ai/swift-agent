@@ -44,6 +44,13 @@ actor PlaygroundLLMClient: AgentLLMClient {
         if latency > .zero {
             try await Task.sleep(for: latency)
         }
+        if request.metadata?.purpose == .compaction {
+            let message = ChatMessage(role: "assistant", content: Self.summary)
+            return ChatCompletionResponse(
+                choices: [Choice(message: message, finish_reason: "stop")],
+                usage: Self.usage(for: request, reply: message)
+            )
+        }
         let messages = request.messages
         let userIndex = messages.lastIndex { $0.role == "user" }
         let prompt = (userIndex.map { messages[$0].content ?? "" } ?? "").lowercased()
@@ -122,6 +129,12 @@ actor PlaygroundLLMClient: AgentLLMClient {
     }
 
     // MARK: - Answers
+
+    /// What it says when asked to summarize the conversation.
+    private static let summary = """
+        The person is exploring the swift-parser repository. The tokenizer, its tests and the commit log have been \
+        read; testKeepsQuotedStrings fails because the closing quote is dropped.
+        """
 
     static let helpAnswer = """
         I'm a demo agent on a scripted model, so I know a few tricks:

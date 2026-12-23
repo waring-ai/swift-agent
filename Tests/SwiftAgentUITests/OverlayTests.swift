@@ -123,7 +123,7 @@ final class AgentPresenceTests: XCTestCase {
         XCTAssertEqual(area.minX, 392)
         XCTAssertEqual(area.maxX, 508)
         XCTAssertEqual(area.minY, 96)
-        XCTAssertEqual(area.maxY, 436)
+        XCTAssertEqual(area.maxY, 420)
     }
 
     func testCrampedMapWidensRatherThanOverlapping() {

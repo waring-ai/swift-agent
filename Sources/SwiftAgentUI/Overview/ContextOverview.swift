@@ -2,7 +2,8 @@
 //  ContextOverview.swift
 //  SwiftAgentUI
 //
-//  An agent's context at a glance: how big it is, what fills it, which
+//  An agent's context at a glance: how full it is until its next
+//  compaction, how big it is, what fills it, which
 //  sections and entries cost the most, how much compaction folded away, and
 //  whether the prompt's order lets a provider's cache do its job.
 //
@@ -14,19 +15,27 @@ import SwiftUI
 public struct ContextOverview: View {
     private let context: AgentContext
     private let largestCount: Int
+    private let contextUsage: ContextUsage?
 
     @Environment(\.contextMeasure) private var measure
 
-    /// `largestCount` caps the lists of largest sections and entries.
-    public init(context: AgentContext, largestCount: Int = 8) {
+    /// `largestCount` caps the lists of largest sections and entries. `contextUsage` is how full `context` is, left out
+    /// when nil.
+    public init(context: AgentContext, largestCount: Int = 8, contextUsage: ContextUsage? = nil) {
         self.context = context
         self.largestCount = largestCount
+        self.contextUsage = contextUsage
     }
 
     public var body: some View {
         let breakdown = ContextBreakdown(context: context, measure: measure)
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
+                if let contextUsage {
+                    InspectorGroup(title: "Until the next compaction") {
+                        ContextUsageGauge(contextUsage, style: .bar)
+                    }
+                }
                 metrics(breakdown)
                 InspectorGroup(title: "What the next request sends", trailing: measure.format(breakdown.total)) {
                     ContextBreakdownBar(breakdown)
@@ -210,6 +219,6 @@ extension ContextEntry {
 // MARK: - Previews
 
 #Preview("Overview") {
-    ContextOverview(context: InspectorSamples.context)
+    ContextOverview(context: InspectorSamples.context, contextUsage: InspectorSamples.contextUsage)
         .frame(width: 760, height: 640)
 }

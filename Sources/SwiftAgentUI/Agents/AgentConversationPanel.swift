@@ -39,7 +39,12 @@ public struct AgentConversationPanel<Accessory: View>: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            AgentChatHeader(name: agent.name, activity: agent.activity, detail: agent.detail) {
+            AgentChatHeader(
+                name: agent.name,
+                activity: agent.activity,
+                detail: agent.detail,
+                contextUsage: agent.contextUsage
+            ) {
                 switcher
                 accessory
             }
@@ -104,7 +109,12 @@ extension AgentConversationPanel where Accessory == EmptyView {
 
 #Preview("Conversation panel") {
     AgentConversationPanel(
-        agent: AgentPresence(InspectorSamples.agent, activity: .working("Reading Tokenizer.swift"), detail: "frontier"),
+        agent: AgentPresence(
+            InspectorSamples.agent,
+            activity: .working("Reading Tokenizer.swift"),
+            detail: "frontier",
+            contextUsage: InspectorSamples.contextUsage
+        ),
         entries: InspectorSamples.context.entries,
         agents: AgentPresence.previewTeam,
         selection: .constant(nil)

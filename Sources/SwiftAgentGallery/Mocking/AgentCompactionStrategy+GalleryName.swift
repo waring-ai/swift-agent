@@ -4,6 +4,7 @@
 //
 
 import SwiftAgent
+import SwiftAgentUI
 
 extension AgentCompactionStrategy {
     /// A short name for the strategy and its main settings, for a scenario's header.
@@ -20,7 +21,7 @@ extension AgentCompactionStrategy {
         case .hybrid(let config):
             return "Hybrid, window \(config.masking.window)"
         case .archive(let config):
-            return "Archive at \(config.tokenThreshold / 1000)K, keep \(config.tailTurns)"
+            return "Archive at \(ContextMeasure.compact(config.tokenThreshold)) tokens, keep \(config.tailTurns)"
         }
     }
 }

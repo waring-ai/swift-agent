@@ -105,7 +105,8 @@ struct ScenarioDetailView: View {
                     AgentChatHeader(
                         name: conversation.agent.name,
                         status: session.isRunning ? .working : .idle,
-                        detail: model(of: conversation.agent)
+                        detail: mock(of: conversation)?.model,
+                        contextUsage: contextUsage(of: conversation)
                     )
                     Divider()
                     ChatTranscript(context: conversation.context)
@@ -119,7 +120,8 @@ struct ScenarioDetailView: View {
             if let conversation = selectedConversation {
                 AgentInspector(
                     context: conversation.context,
-                    exchanges: session.store.exchanges(forAgent: conversation.agent.id)
+                    exchanges: session.store.exchanges(forAgent: conversation.agent.id),
+                    contextUsage: contextUsage(of: conversation)
                 )
                 .id("\(conversation.id)-\(session.generation)")
             } else {
@@ -139,8 +141,12 @@ struct ScenarioDetailView: View {
         return conversations.first { $0.id == agentID } ?? conversations.first
     }
 
-    private func model(of agent: AgentIdentity) -> String? {
-        session.scenario.agents.first { $0.identity == agent }?.model
+    private func mock(of conversation: ScenarioRun.Conversation) -> MockAgent? {
+        session.scenario.agents.first { $0.identity == conversation.agent }
+    }
+
+    private func contextUsage(of conversation: ScenarioRun.Conversation) -> ContextUsage? {
+        mock(of: conversation)?.compaction.contextUsage(of: conversation.context)
     }
 
     private var agentBinding: Binding<String> {

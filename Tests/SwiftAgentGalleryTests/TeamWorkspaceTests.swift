@@ -31,7 +31,15 @@ final class TeamWorkspaceTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(5))
         }
 
+        let finished = workspace.agents.compactMap(\.contextUsage?.percent)
+        XCTAssertEqual(finished.count, 3)
+        XCTAssertTrue(finished.allSatisfy { (1..<100).contains($0) }, "\(finished)")
+
         workspace.replay.seek(to: 1)
+
+        let earlier = workspace.agents.compactMap(\.contextUsage?.percent)
+        XCTAssertLessThan(earlier[0], finished[0], "usage is as of the shown step")
+        XCTAssertEqual(earlier[1], 0)
 
         XCTAssertEqual(workspace.agents.map(\.activity), [.working(nil), .notStarted, .notStarted])
         XCTAssertTrue(workspace.status.hasPrefix("Looking back"))

@@ -52,16 +52,25 @@ public final class AgentChatSession: ObservableObject {
     @Published public private(set) var activeSteps: [ChatToolStep] = []
     /// What the session's turns have spent, failed turns included, as the agent loop reported it.
     @Published public private(set) var spend: Spend = .zero
+    /// How far the context has grown towards its next compaction, kept up while a turn runs. Nil when the session's
+    /// compaction has no such point, or before the first turn of a session that wasn't given its `compaction`.
+    @Published public private(set) var contextUsage: ContextUsage?
 
     /// The agent this conversation is with, for headers.
     public let agent: AgentIdentity?
 
     private let turn: Turn
+    /// How the turns compact, when the host said, to measure a conversation no turn has reported on.
+    private let compaction: (any AgentContextCompactor)?
     private var task: Task<Void, Never>?
     /// Counts turns, so a stopped turn that finishes late changes nothing.
     private var generation = 0
     /// The conversation as far as the running turn has got, once its tools have run.
-    private var progress: AgentContext?
+    private var progress: (context: AgentContext, usage: ContextUsage?)?
+    /// How full `context` is, to go back to when a turn that added nothing to it ends.
+    private var settledUsage: ContextUsage?
+    /// What the latest turn last reported.
+    private var reportedUsage: ContextUsage?
     /// Whether `context` already holds `pendingPrompt`, with work done for it.
     private var isPendingPromptInContext = false
     /// The turn just stopped, which may still report what its tools did until another turn starts.
@@ -69,11 +78,20 @@ public final class AgentChatSession: ObservableObject {
 
     // MARK: - Init
 
-    /// A session that runs each turn with `turn`, for hosts that call the agent loop themselves.
-    public init(context: AgentContext = AgentContext(), agent: AgentIdentity? = nil, turn: @escaping Turn) {
+    /// A session that runs each turn with `turn`, for hosts that call the agent loop themselves. Turns report how full
+    /// the context is as they run; pass the `compaction` they use to know it before the first one too.
+    public init(
+        context: AgentContext = AgentContext(),
+        agent: AgentIdentity? = nil,
+        compaction: (any AgentContextCompactor)? = nil,
+        turn: @escaping Turn
+    ) {
         self.context = context
         self.agent = agent
+        self.compaction = compaction
         self.turn = turn
+        settledUsage = compaction?.contextUsage(of: context)
+        contextUsage = settledUsage
     }
 
     /// A session that runs each turn with `AgentLoop.runConversationalTurn` and these settings.
@@ -89,7 +107,7 @@ public final class AgentChatSession: ObservableObject {
         temperature: Double = 0.2,
         agent: AgentIdentity? = nil
     ) {
-        self.init(context: context, agent: agent) { context, prompt, observer in
+        self.init(context: context, agent: agent, compaction: compaction) { context, prompt, observer in
             try await AgentLoop.runConversationalTurn(
                 context: context,
                 userContent: prompt,
@@ -178,6 +196,7 @@ public final class AgentChatSession: ObservableObject {
         stop()
         stoppedGeneration = nil
         self.context = context
+        settle(compaction?.contextUsage(of: context))
         pendingPrompt = nil
         isPendingPromptInContext = false
         activeSteps = []
@@ -197,6 +216,7 @@ public final class AgentChatSession: ObservableObject {
         generation += 1
         stoppedGeneration = nil
         progress = nil
+        reportedUsage = nil
         let current = generation
         let context = self.context
         let turn = self.turn
@@ -220,6 +240,7 @@ public final class AgentChatSession: ObservableObject {
     private func finish(_ turn: Int, with result: AgentTurnResult) {
         guard turn == generation else { return }
         context = result.context
+        settle(reportedUsage ?? compaction?.contextUsage(of: context))
         progress = nil
         pendingPrompt = nil
         isPendingPromptInContext = false
@@ -242,10 +263,20 @@ public final class AgentChatSession: ObservableObject {
 
     /// Takes on what the turn that just ended did before it failed or was stopped, if its tools ran.
     private func keepProgress() {
-        guard let progress else { return }
-        context = progress
+        guard let progress else {
+            settle(settledUsage)
+            return
+        }
+        context = progress.context
+        settle(progress.usage)
         self.progress = nil
         isPendingPromptInContext = pendingPrompt != nil
+    }
+
+    /// Shows `usage` as how full `context` is.
+    private func settle(_ usage: ContextUsage?) {
+        settledUsage = usage
+        contextUsage = usage
     }
 
     // MARK: - Observing
@@ -264,6 +295,9 @@ public final class AgentChatSession: ObservableObject {
             },
             onContextUpdate: { [weak self] context in
                 await self?.contextUpdated(context, generation: generation)
+            },
+            onContextUsage: { [weak self] usage in
+                await self?.usageReported(usage, generation: generation)
             }
         )
     }
@@ -274,8 +308,17 @@ public final class AgentChatSession: ObservableObject {
 
     private func contextUpdated(_ context: AgentContext, generation: Int) {
         guard generation == self.generation || generation == stoppedGeneration else { return }
-        progress = context
+        progress = (context, reportedUsage ?? compaction?.contextUsage(of: context))
         if generation == stoppedGeneration { keepProgress() }
+    }
+
+    /// A stopped turn's usage is kept only for the `contextUpdated` that may follow it.
+    private func usageReported(_ usage: ContextUsage, generation: Int) {
+        guard generation == self.generation || generation == stoppedGeneration else { return }
+        reportedUsage = usage
+        if generation == self.generation {
+            contextUsage = usage
+        }
     }
 
     private func toolStarted(_ start: ToolCallStart, generation: Int) {

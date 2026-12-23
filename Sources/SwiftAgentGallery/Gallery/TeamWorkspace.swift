@@ -84,8 +84,19 @@ final class TeamWorkspace: ObservableObject {
     /// Every agent of the team, doing what it was doing at the replay's position.
     var agents: [AgentPresence] {
         scenario.agents.map { agent in
-            AgentPresence(agent.identity, activity: activity(of: agent.identity.id), detail: agent.model)
+            AgentPresence(
+                agent.identity,
+                activity: activity(of: agent.identity.id),
+                detail: agent.model,
+                contextUsage: contextUsage(of: agent)
+            )
         }
+    }
+
+    /// How full `agent`'s context was at the replay's position.
+    private func contextUsage(of agent: MockAgent) -> ContextUsage? {
+        let entries = replay.entries(for: agent.identity.id)
+        return agent.compaction.contextUsage(of: AgentContext(id: nil, sections: agent.sections, entries: entries))
     }
 
     /// One line on where the team is.

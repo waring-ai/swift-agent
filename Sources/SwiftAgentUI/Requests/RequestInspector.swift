@@ -62,6 +62,9 @@ public struct RequestInspector: View {
                     InspectorBadge(text: agent.name, color: .purple, systemImage: "person.crop.circle")
                         .help(agent.id + (agent.parentID.map { " · spawned by \($0)" } ?? ""))
                 }
+                if let usage = exchange.metadata?.contextUsage {
+                    ContextUsageGauge(usage)
+                }
                 if let turnID = exchange.metadata?.turnID {
                     Text("turn \(turnID.prefix(8))")
                         .font(.caption.monospaced())

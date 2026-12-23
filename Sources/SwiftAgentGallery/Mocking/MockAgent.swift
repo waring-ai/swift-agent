@@ -15,7 +15,7 @@ struct MockAgent: Sendable {
     var sections: [ContextSection]
     var tools: [MockTool] = []
     var skills: [AgentSkill] = []
-    var compaction: AgentCompactionStrategy = .none
+    var compaction: AgentCompactionStrategy = .archive()
     var maxConcurrentToolCalls = 1
 
     /// The provider the loop asks for this agent's prompt, tools and skills each round.

@@ -13,6 +13,8 @@ import SwiftAgent
 enum InspectorSamples {
     static let agent = AgentIdentity(id: "card-42", name: "Research agent")
 
+    static let contextUsage = ContextUsage(used: 105_000, limit: 250_000, unit: .tokens)
+
     static let context: AgentContext = {
         var context = AgentContext(id: "conversation-1", sections: sections, entries: [])
 
@@ -146,7 +148,8 @@ enum InspectorSamples {
                 round: 1,
                 context: ContextManifest(segments: segments),
                 conversation: context,
-                window: window
+                window: window,
+                contextUsage: contextUsage
             )
         )
     }

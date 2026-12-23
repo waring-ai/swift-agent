@@ -10,8 +10,8 @@
 import SwiftAgent
 import SwiftUI
 
-/// Agents as a tree of avatars joined to the agent they report to, with what each is doing. Tapping an agent selects
-/// it; tapping it again clears the selection. Inside a `FloatingPanelLayout` it stays clear of the panels.
+/// Agents as a tree of avatars joined to the agent they report to, with what each is doing and how full its context is.
+/// Tapping an agent selects it; tapping it again clears the selection. Inside a `FloatingPanelLayout` it stays clear of the panels.
 public struct AgentTeamMap: View {
     private let agents: [AgentPresence]
     @Binding private var selection: String?
@@ -78,7 +78,7 @@ public struct AgentTeamMap: View {
         // Room for half a node either side of its centre, and above the top row for a caption over the canvas.
         let horizontal: CGFloat = 80
         let top: CGFloat = 96
-        let bottom: CGFloat = 64
+        let bottom: CGFloat = 80
         let rect = CGRect(
             x: insets.leading + horizontal,
             y: insets.top + top,
@@ -173,6 +173,13 @@ struct AgentMapNode: View {
             }
             .lineLimit(1)
             .frame(width: AgentTeamMap.nodeWidth)
+            // Hung below the node, so agents in a row line up whether or not their usage is known.
+            .overlay(alignment: .bottom) {
+                if let usage = agent.contextUsage {
+                    ContextUsageGauge(usage, style: .percentage)
+                        .offset(y: 18)
+                }
+            }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

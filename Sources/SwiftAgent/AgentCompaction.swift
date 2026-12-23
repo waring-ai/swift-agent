@@ -102,6 +102,11 @@ public protocol AgentContextCompactor: Sendable {
         llm: any AgentLLMClient,
         turnContext: AgentCompactionContext
     ) async throws -> AgentCompactionResult
+
+    /// How full `context` is, counted towards this strategy's next compaction, for a UI to show. `lastPromptTokens`
+    /// is what the provider reported for the latest request, if known. Nil, the default, when there is no such point.
+    /// A strategy that wraps another forwards to it.
+    func contextUsage(of context: AgentContext, lastPromptTokens: Int?) -> ContextUsage?
 }
 
 public extension AgentContextCompactor {
@@ -556,20 +561,8 @@ public struct LLMSummaryCompactor: AgentContextCompactor, Codable, Sendable, Equ
             return AgentCompactionResult(canonicalMessages: [], requestMessages: [], spend: .zero)
         }
 
-        // Locate the most recent summary checkpoint, if any.
         let lastCheckpointIndex = messages.lastIndex(where: { Self.isCheckpoint($0) })
-        let searchStartIndex = (lastCheckpointIndex ?? -1) + 1
-
-        // Identify the start message index of each tool-calling turn after `lastCheckpointIndex`.
-        var turnStartIndices: [Int] = []
-        if searchStartIndex < messages.count {
-            for idx in searchStartIndex..<messages.count {
-                let msg = messages[idx]
-                if msg.role == "assistant", let calls = msg.tool_calls, !calls.isEmpty {
-                    turnStartIndices.append(idx)
-                }
-            }
-        }
+        let turnStartIndices = Self.toolRoundStarts(in: messages)
 
         let turnThreshold = config.accumulateTurns + config.tailTurns
         let hitTurnThreshold = turnStartIndices.count >= turnThreshold
@@ -893,6 +886,14 @@ public struct LLMSummaryCompactor: AgentContextCompactor, Codable, Sendable, Equ
         }) else { return nil }
         let answered = messages[(index + 1)...].contains { $0.role == "assistant" && ($0.tool_calls ?? []).isEmpty }
         return answered ? nil : index
+    }
+
+    /// The index of each assistant message that calls tools since the latest summary checkpoint, if any.
+    static func toolRoundStarts(in messages: [ChatMessage]) -> [Int] {
+        let start = messages.lastIndex(where: isCheckpoint).map { $0 + 1 } ?? 0
+        return messages.indices[start...].filter {
+            messages[$0].role == "assistant" && messages[$0].tool_calls?.isEmpty == false
+        }
     }
 
     public static func isCheckpoint(_ message: ChatMessage) -> Bool {

@@ -41,23 +41,26 @@ public struct AgentAvatar: View {
     }
 }
 
-/// An agent's avatar, name and status, with room for the host's own controls. Inside a floating panel it ends with
-/// the panel's close button.
+/// An agent's avatar, name and status, how full its context is, and room for the host's own controls. Inside a floating
+/// panel it ends with the panel's close button.
 public struct AgentChatHeader<Accessory: View>: View {
     private let name: String
     private let activity: AgentActivity
     private let detail: String?
+    private let contextUsage: ContextUsage?
     private let accessory: Accessory
 
     public init(
         name: String,
         activity: AgentActivity,
         detail: String? = nil,
+        contextUsage: ContextUsage? = nil,
         @ViewBuilder accessory: () -> Accessory
     ) {
         self.name = name
         self.activity = activity
         self.detail = detail
+        self.contextUsage = contextUsage
         self.accessory = accessory()
     }
 
@@ -65,9 +68,16 @@ public struct AgentChatHeader<Accessory: View>: View {
         name: String,
         status: AgentChatSession.Status = .idle,
         detail: String? = nil,
+        contextUsage: ContextUsage? = nil,
         @ViewBuilder accessory: () -> Accessory
     ) {
-        self.init(name: name, activity: AgentActivity(status), detail: detail, accessory: accessory)
+        self.init(
+            name: name,
+            activity: AgentActivity(status),
+            detail: detail,
+            contextUsage: contextUsage,
+            accessory: accessory
+        )
     }
 
     public var body: some View {
@@ -76,14 +86,20 @@ public struct AgentChatHeader<Accessory: View>: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(name)
                     .font(.headline)
-                HStack(spacing: 5) {
-                    AgentActivityDot(activity: activity, size: 6)
-                    Text(statusLine)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                HStack(spacing: 10) {
+                    HStack(spacing: 5) {
+                        AgentActivityDot(activity: activity, size: 6)
+                        Text(statusLine)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .lineLimit(1)
+                    .help(activity.failure ?? "")
+                    // With the status rather than at the trailing edge, where hosts lay controls over the header.
+                    if let contextUsage {
+                        ContextUsageGauge(contextUsage)
+                    }
                 }
-                .lineLimit(1)
-                .help(activity.failure ?? "")
             }
             Spacer(minLength: 8)
             accessory
@@ -99,12 +115,17 @@ public struct AgentChatHeader<Accessory: View>: View {
 }
 
 extension AgentChatHeader where Accessory == EmptyView {
-    public init(name: String, status: AgentChatSession.Status = .idle, detail: String? = nil) {
-        self.init(name: name, status: status, detail: detail) { EmptyView() }
+    public init(
+        name: String,
+        status: AgentChatSession.Status = .idle,
+        detail: String? = nil,
+        contextUsage: ContextUsage? = nil
+    ) {
+        self.init(name: name, status: status, detail: detail, contextUsage: contextUsage) { EmptyView() }
     }
 
-    public init(name: String, activity: AgentActivity, detail: String? = nil) {
-        self.init(name: name, activity: activity, detail: detail) { EmptyView() }
+    public init(name: String, activity: AgentActivity, detail: String? = nil, contextUsage: ContextUsage? = nil) {
+        self.init(name: name, activity: activity, detail: detail, contextUsage: contextUsage) { EmptyView() }
     }
 }
 
@@ -112,7 +133,12 @@ extension AgentChatHeader where Accessory == EmptyView {
 
 #Preview("Header") {
     VStack(spacing: 0) {
-        AgentChatHeader(name: "Research agent", status: .working, detail: "frontier-large")
+        AgentChatHeader(
+            name: "Research agent",
+            status: .working,
+            detail: "frontier-large",
+            contextUsage: ContextUsage(used: 105_000, limit: 250_000, unit: .tokens)
+        )
         Divider()
         AgentChatHeader(name: "Test runner", status: .failed("LLM error 503")) {
             Button("Inspect") {}

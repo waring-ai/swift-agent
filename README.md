@@ -45,6 +45,9 @@ the prompt, with **Retry** and **Edit** under it. If its tools had already run, 
 compaction, with a marker where the agent sees a summary instead. `session.context` is the conversation to save or
 pass on; `reset(to:)` restores one. Pass `llm: inspector.recording(client)` to inspect the same agent live.
 
+The header shows how full the agent's context is until its next compaction (see
+[Context usage](#context-usage)). Without a header, it shows under the composer.
+
 To call the loop yourself, for a budget or a custom provider, give the session a `turn` closure and pass its
 observer through:
 
@@ -56,6 +59,9 @@ AgentChatSession(context: saved, agent: identity) { context, prompt, observer in
 }
 ```
 
+Turns report their context usage through the same observer. Pass the session the `compaction` they use as well, to show
+it for a restored conversation before its first turn.
+
 The pieces are public for hosts that build their own layout:
 
 | View or type | What it is |
@@ -65,7 +71,8 @@ The pieces are public for hosts that build their own layout:
 | `ChatMessageBubble` | One message, with Markdown, code blocks and attachments. |
 | `ChatToolActivity` / `ChatToolStep` | A run of tool calls as one line that opens into each call's input and output. |
 | `ChatComposer` | A growing message field with attachments and a send or stop button. |
-| `AgentChatHeader` / `AgentAvatar` | An agent's avatar, name and status, with a slot for your own controls. |
+| `AgentChatHeader` / `AgentAvatar` | An agent's avatar, name, status and context usage, with a slot for your own controls. |
+| `ContextUsageGauge` | How full a context is until its next compaction, as a ring and percentage or a wide bar. |
 | `ChatAttachmentView` / `ChatAttachmentChip` | An image thumbnail, or a chip naming a file. |
 | `ChatTypingIndicator` | Dots for an agent that is working on a reply. |
 
@@ -97,8 +104,8 @@ FloatingPanelLayout(
 }
 ```
 
-`team` is an `[AgentPresence]`: each agent's identity, what it is doing (`AgentActivity`) and a detail such as its
-model. Agents with a `parentID` are drawn under that agent. After each turn, call
+`team` is an `[AgentPresence]`: each agent's identity, what it is doing (`AgentActivity`), a detail such as its
+model, and its `contextUsage`, which the roster, the map and the conversation panel show. Agents with a `parentID` are drawn under that agent. After each turn, call
 `replay.record(result.context, for: agent)`. Only entries it hasn't seen become new steps, so the replay follows every
 agent live. A person can pause it while the agents keep working, step back through what each one did, or play it
 forward, and every transcript shows its conversation as it was at that step.
@@ -176,7 +183,7 @@ Recording passes each request through unchanged. It keeps the request and its re
 
 | View | Shows |
 | --- | --- |
-| `ContextOverview` | Size of prompt and conversation, a breakdown by kind, the largest sections and entries, what compaction folded away, and sections whose stability order defeats prompt caching. |
+| `ContextOverview` | How full the context is until its next compaction, size of prompt and conversation, a breakdown by kind, the largest sections and entries, what compaction folded away, and sections whose stability order defeats prompt caching. |
 | `PromptSectionsView` / `ContextSectionDetail` | Each prompt section with its parameter values highlighted where they landed, its template and version, and parameters the template never uses. |
 | `ConversationTranscript` / `ContextEntryRow` | The conversation turn by turn, including entries folded into summaries, with tool calls, results and attachments. Filter by kind or text. |
 | `RequestsView` / `RequestInspector` | Each request: agent, turn, round and purpose; what filled it; every message with the entry it stands for and the original of any it sent rewritten; tools offered; the response, usage and cost. |
@@ -215,6 +222,29 @@ AgentInspector(context: context)
 ```
 
 `ContextBreakdown(context:measure:)` and `ContextBreakdown(request:measure:)` give the same figures without UI.
+
+### Context usage
+
+`ContextUsage` says how full a context is as a percentage of the way to its next compaction. The compaction strategy
+measures it against its own trigger, so 100% always means that compaction is due:
+
+| Strategy | What fills up |
+| --- | --- |
+| `archive` | Estimated tokens of the messages the next request sends, against `tokenThreshold`. |
+| `llmSummary`, `hybrid` | Tool-calling rounds since the last summary, or prompt tokens against `tokenThreshold` when that is nearer. |
+| `none`, `searchableHistory`, `observationMasking` | Nothing: they have no point at which they compact, so there is no percentage and the views leave it out. |
+
+```swift
+let observer = AgentLoopObserver(onContextUsage: { await model.show($0) })   // as a turn runs
+let usage = compaction.contextUsage(of: context)                            // for a context you hold
+
+ContextUsageGauge(usage, style: .bar)
+AgentPresence(identity, activity: .idle, contextUsage: usage)
+```
+
+Every turn request also carries it as `metadata.contextUsage`, which is where `LiveAgentInspector` reads it. A custom
+`AgentContextCompactor` has no percentage until it implements `contextUsage(of:lastPromptTokens:)`; one that wraps
+another strategy forwards the call.
 
 ### Archive compaction (the default)
 

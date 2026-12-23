@@ -9,8 +9,8 @@
 import SwiftAgent
 import SwiftUI
 
-/// A list of agents, indented under the agent they report to, with what each is doing. Selecting one sets
-/// `selection` to its id; selecting it again clears it.
+/// A list of agents, indented under the agent they report to, with what each is doing and how full its
+/// context is. Selecting one sets `selection` to its id; selecting it again clears it.
 public struct AgentRoster: View {
     private let title: String
     private let agents: [AgentPresence]
@@ -92,6 +92,9 @@ struct AgentRosterRow: View {
                 }
                 .lineLimit(1)
                 Spacer(minLength: 0)
+                if let usage = agent.contextUsage {
+                    ContextUsageGauge(usage, style: .percentage)
+                }
             }
             .padding(.vertical, 6)
             .padding(.horizontal, 8)
@@ -122,16 +125,19 @@ struct AgentRosterRow: View {
 
 extension AgentPresence {
     static let previewTeam: [AgentPresence] = [
-        AgentPresence(AgentIdentity(id: "coordinator", name: "Coordinator"), activity: .idle, detail: "frontier-large"),
+        AgentPresence(AgentIdentity(id: "coordinator", name: "Coordinator"), activity: .idle, detail: "frontier-large",
+                      contextUsage: ContextUsage(used: 48_000, limit: 250_000, unit: .tokens)),
         AgentPresence(
             AgentIdentity(id: "helper.researcher", name: "Researcher", parentID: "coordinator"),
             activity: .working("Reading the commit log"),
-            detail: "frontier-large"
+            detail: "frontier-large",
+            contextUsage: ContextUsage(used: 201_000, limit: 250_000, unit: .tokens)
         ),
         AgentPresence(
             AgentIdentity(id: "helper.tester", name: "Tester", parentID: "coordinator"),
             activity: .failed("LLM error 503"),
-            detail: "fast-small"
+            detail: "fast-small",
+            contextUsage: ContextUsage(used: 29, limit: 31, unit: .toolRounds)
         ),
         AgentPresence(AgentIdentity(id: "reviewer", name: "Reviewer"), activity: .notStarted)
     ]

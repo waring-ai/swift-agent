@@ -18,7 +18,7 @@ enum GalleryFixtures {
     /// A research agent with the shared prompt and every repository tool.
     static func researchAgent(
         identity: AgentIdentity = researcher,
-        compaction: AgentCompactionStrategy = .none
+        compaction: AgentCompactionStrategy = .archive()
     ) -> MockAgent {
         MockAgent(
             identity: identity,

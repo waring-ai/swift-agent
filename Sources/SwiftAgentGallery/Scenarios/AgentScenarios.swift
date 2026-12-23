@@ -10,6 +10,8 @@ import SwiftAgent
 
 extension MockScenario {
     static let coordinatorAndHelpers: MockScenario = {
+        // Small enough that these short conversations visibly fill their contexts.
+        let compaction = AgentCompactionStrategy.archive(tokenThreshold: 250)
         let coordinator = MockAgent(
             identity: AgentIdentity(id: "coordinator", name: "Coordinator"),
             sections: [
@@ -20,13 +22,16 @@ extension MockScenario {
                     stability: .fixed,
                     text: "You coordinate a researcher and a tester. Split the work, then combine their findings."
                 )
-            ]
+            ],
+            compaction: compaction
         )
         let researcher = GalleryFixtures.researchAgent(
-            identity: AgentIdentity(id: "helper.researcher", name: "Researcher", parentID: "coordinator")
+            identity: AgentIdentity(id: "helper.researcher", name: "Researcher", parentID: "coordinator"),
+            compaction: compaction
         )
         var tester = GalleryFixtures.researchAgent(
-            identity: AgentIdentity(id: "helper.tester", name: "Tester", parentID: "coordinator")
+            identity: AgentIdentity(id: "helper.tester", name: "Tester", parentID: "coordinator"),
+            compaction: compaction
         )
         tester.model = "fast-small"
         return MockScenario(

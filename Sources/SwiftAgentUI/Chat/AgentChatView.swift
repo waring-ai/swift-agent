@@ -25,7 +25,8 @@ public struct AgentChatView: View {
     @State private var dropped: [ChatDrop.Item] = []
     @State private var isDropTargeted = false
 
-    /// `title` names the agent in the header, defaulting to the session's agent; with neither, there is no header.
+    /// `title` names the agent in the header, defaulting to the session's agent; with neither, there is no header, and
+    /// how full the agent's context is shows under the composer instead.
     /// `suggestions` are prompts offered, one tap to send, while the conversation is empty. With a `workspace`, files the
     /// person drops or attaches are copied into it and tagged in the message by path (see `ChatWorkspace`).
     public init(
@@ -49,7 +50,7 @@ public struct AgentChatView: View {
     public var body: some View {
         VStack(spacing: 0) {
             if let name {
-                AgentChatHeader(name: name, status: session.status)
+                AgentChatHeader(name: name, status: session.status, contextUsage: session.contextUsage)
                 Divider()
             }
             Group {
@@ -89,6 +90,13 @@ public struct AgentChatView: View {
             )
             .attaching(droppedElsewhere: $dropped)
             .padding(12)
+            // Under a host's own header, or none, the gauge goes by the composer instead.
+            if name == nil, let usage = session.contextUsage {
+                ContextUsageGauge(usage)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                    .padding(.horizontal, 24)
+                    .padding(.bottom, 8)
+            }
         }
     }
 

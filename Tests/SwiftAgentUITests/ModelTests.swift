@@ -4,6 +4,19 @@ import SwiftUI
 import XCTest
 
 final class ModelTests: XCTestCase {
+    func testContextUsageReadsAsAPercentageOfTheWayToCompaction() {
+        let started = ContextUsage(used: 300, limit: 250_000, unit: .tokens)
+        XCTAssertEqual(started.percentText, "<1%")
+        XCTAssertEqual(ContextUsage(used: 0, limit: 250_000, unit: .tokens).percentText, "0%")
+
+        let filling = ContextUsage(used: 201_000, limit: 250_000, unit: .tokens)
+        XCTAssertEqual(filling.percentText, "80%")
+        XCTAssertEqual(filling.amount, "201k of 250k tokens")
+        XCTAssertEqual(filling.level, .filling)
+        XCTAssertEqual(ContextUsage(used: 13, limit: 31, unit: .toolRounds).amount, "13 of 31 tool rounds")
+        XCTAssertEqual(ContextUsage(used: 9, limit: 10, unit: .toolRounds).level, .nearlyFull)
+    }
+
     func testTurnsGroupEntriesByTurnInOrder() {
         let entries = [
             ContextEntry(id: "a", message: ChatMessage(role: "user", content: "old")),

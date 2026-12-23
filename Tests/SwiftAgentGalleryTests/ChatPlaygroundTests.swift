@@ -34,6 +34,21 @@ final class ChatPlaygroundTests: XCTestCase {
         XCTAssertEqual(session.pendingPrompt, [.text("Simulate an outage")])
     }
 
+    func testAskingFillsTheContextUntilItCompacts() async {
+        let playground = ChatPlayground(latency: .zero)
+        var percents = [playground.session.contextUsage?.percent ?? -1]
+        for _ in 0..<8 {
+            playground.session.send("Read the tokenizer and its tests")
+            await playground.session.waitUntilIdle()
+            percents.append(playground.session.contextUsage?.percent ?? -1)
+        }
+
+        XCTAssertEqual(percents.first, 0)
+        XCTAssertGreaterThan(percents[2], percents[1])
+        XCTAssertTrue(zip(percents, percents.dropFirst()).contains { $0 > $1 }, "never compacted: \(percents)")
+        XCTAssertEqual(playground.session.status, .idle)
+    }
+
     func testDebuggingShowsBothToolRoundsAsOneActivity() async {
         let playground = ChatPlayground(latency: .zero)
         playground.session.send("Why is a tokenizer test failing?")

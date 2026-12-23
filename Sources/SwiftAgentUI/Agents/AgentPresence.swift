@@ -2,22 +2,32 @@
 //  AgentPresence.swift
 //  SwiftAgentUI
 //
-//  One agent as the multi-agent views show it: who it is, what it is doing
-//  and a line about it, such as its model.
+//  One agent as the multi-agent views show it: who it is, what it is doing,
+//  a line about it, such as its model, and how full its context is.
 //
 
 import SwiftAgent
 
-/// An agent, what it is doing, and a short detail such as its model, for rosters, maps and panel headers.
+/// An agent, what it is doing, a short detail such as its model, and how full its context is, for rosters, maps and
+/// panel headers.
 public struct AgentPresence: Identifiable, Sendable, Equatable {
     public var identity: AgentIdentity
     public var activity: AgentActivity
     public var detail: String?
+    /// How far its context has grown towards its next compaction, from `AgentLoopObserver.onContextUsage` or
+    /// `AgentContextCompactor.contextUsage(of:)`; nil when that isn't known or it never compacts.
+    public var contextUsage: ContextUsage?
 
-    public init(_ identity: AgentIdentity, activity: AgentActivity = .idle, detail: String? = nil) {
+    public init(
+        _ identity: AgentIdentity,
+        activity: AgentActivity = .idle,
+        detail: String? = nil,
+        contextUsage: ContextUsage? = nil
+    ) {
         self.identity = identity
         self.activity = activity
         self.detail = detail
+        self.contextUsage = contextUsage
     }
 
     public var id: String { identity.id }

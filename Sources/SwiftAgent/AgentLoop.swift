@@ -45,6 +45,10 @@ public struct AgentLoopObserver: Sendable {
     /// Called with the reason when compaction fails or achieves nothing during a turn. The turn goes on with the
     /// history it had, and compaction is tried again some rounds later.
     public var onCompactionFailure: (@Sendable (String) async -> Void)?
+    /// Called with how full the context is, counted towards its next compaction, as the turn changes it: before each
+    /// request, before each `onContextUpdate` for the conversation that one carries, and when the turn ends. Not called
+    /// when the compaction strategy has no such point (see `AgentContextCompactor.contextUsage`).
+    public var onContextUsage: (@Sendable (ContextUsage) async -> Void)?
 
     public init(
         checkBudget: (@Sendable () async -> String?)? = nil,
@@ -53,7 +57,8 @@ public struct AgentLoopObserver: Sendable {
         onToolCallComplete: (@Sendable (ToolCallTrace) async -> Void)? = nil,
         onToolCallStarted: (@Sendable (ToolCallStart) async -> Void)? = nil,
         onContextUpdate: (@Sendable (AgentContext) async -> Void)? = nil,
-        onCompactionFailure: (@Sendable (String) async -> Void)? = nil
+        onCompactionFailure: (@Sendable (String) async -> Void)? = nil,
+        onContextUsage: (@Sendable (ContextUsage) async -> Void)? = nil
     ) {
         self.checkBudget = checkBudget
         self.onSpend = onSpend
@@ -62,6 +67,18 @@ public struct AgentLoopObserver: Sendable {
         self.onToolCallStarted = onToolCallStarted
         self.onContextUpdate = onContextUpdate
         self.onCompactionFailure = onCompactionFailure
+        self.onContextUsage = onContextUsage
+    }
+
+    /// Reports how full `context` is under `compaction`, measuring it only when someone is listening.
+    func reportUsage(
+        of context: AgentContext,
+        under compaction: any AgentContextCompactor,
+        lastPromptTokens: Int?
+    ) async {
+        guard let onContextUsage,
+              let usage = compaction.contextUsage(of: context, lastPromptTokens: lastPromptTokens) else { return }
+        await onContextUsage(usage)
     }
 }
 
@@ -296,8 +313,13 @@ public enum AgentLoop {
                 }
             }
 
+            let usage = compaction.contextUsage(of: conversation, lastPromptTokens: lastPromptTokens)
+            if let usage {
+                await observer.onContextUsage?(usage)
+            }
             let request = makeRequest(
                 conversation: conversation,
+                contextUsage: usage,
                 projection: compactionResult.requestMessages,
                 isHistorySuffix: compaction.usesSearchableHistory,
                 tools: toolDefs.map(\.chatTool),
@@ -353,11 +375,13 @@ public enum AgentLoop {
                     // Only cancellation gets here. The calls that finished did their work, so the host is told of them.
                     conversation.append(outcomes, answering: calls, turnID: turnID, round: iterations)
                     conversation.answerPendingToolCalls(with: AgentContext.interruptedToolResult)
+                    await observer.reportUsage(of: conversation, under: compaction, lastPromptTokens: lastPromptTokens)
                     await observer.onContextUpdate?(conversation)
                     throw error
                 }
                 traces.append(contentsOf: outcomes.map(\.trace))
                 conversation.append(outcomes, answering: calls, turnID: turnID, round: iterations)
+                await observer.reportUsage(of: conversation, under: compaction, lastPromptTokens: lastPromptTokens)
                 await observer.onContextUpdate?(conversation)
                 continue
             }
@@ -380,6 +404,7 @@ public enum AgentLoop {
                 continuations += 1
                 partialReply += text
                 conversation.appendCutOffReply(text, turnID: turnID, round: iterations)
+                await observer.reportUsage(of: conversation, under: compaction, lastPromptTokens: lastPromptTokens)
                 await observer.onContextUpdate?(conversation)
                 continue
             }
@@ -390,6 +415,7 @@ public enum AgentLoop {
             } else if !isEmpty {
                 conversation.append(ChatMessage(role: "assistant", content: text), turnID: turnID, round: iterations)
             }
+            await observer.reportUsage(of: conversation, under: compaction, lastPromptTokens: lastPromptTokens)
             let totalDuration = formatDuration(start.duration(to: clock.now))
             return AgentTurnResult(
                 reply: reply,
@@ -462,6 +488,7 @@ public enum AgentLoop {
         conversation.separator = round.separator
         return makeRequest(
             conversation: conversation,
+            contextUsage: compaction.contextUsage(of: conversation),
             projection: projection,
             isHistorySuffix: compaction.usesSearchableHistory,
             tools: round.tools.map(\.chatTool),
@@ -541,6 +568,7 @@ public enum AgentLoop {
     /// request's messages.
     static func makeRequest(
         conversation: AgentContext,
+        contextUsage: ContextUsage? = nil,
         projection: [ChatMessage],
         isHistorySuffix: Bool = false,
         tools: [ChatTool],
@@ -595,7 +623,8 @@ public enum AgentLoop {
                 purpose: .turn,
                 context: manifest,
                 conversation: conversation,
-                window: aligned == nil ? nil : window
+                window: aligned == nil ? nil : window,
+                contextUsage: contextUsage
             )
         )
     }
