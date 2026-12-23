@@ -89,3 +89,13 @@ struct GalleryTag: View {
             .background(.quaternary, in: Capsule())
     }
 }
+
+// MARK: - Previews
+
+#Preview("Scenario header") {
+    let session = ScenarioSession(scenario: .llmSummary)
+    session.start()
+    return ScenarioHeader(session: session)
+        .frame(width: 800)
+        .padding(.bottom, 12)
+}

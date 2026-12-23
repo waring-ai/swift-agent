@@ -29,3 +29,22 @@ struct ScenarioFailureBanner: View {
         .padding(.bottom, 8)
     }
 }
+
+// MARK: - Previews
+
+#Preview("Failure banner") {
+    ScenarioFailureBanner(failures: [
+        ScenarioRun.Failure(
+            step: 0,
+            agent: GalleryFixtures.researcher,
+            message: "LLM error 429: Rate limit reached for frontier-large. Retry after 20s."
+        ),
+        ScenarioRun.Failure(
+            step: 1,
+            agent: GalleryFixtures.researcher,
+            message: "Expected 'choices' in the response body."
+        )
+    ])
+    .frame(width: 800)
+    .padding(.top, 12)
+}

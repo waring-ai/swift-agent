@@ -14,9 +14,14 @@ import SwiftUI
 struct ScenarioDetailView: View {
     @ObservedObject var session: ScenarioSession
 
-    @State private var mode: ScenarioSession.Mode = .chat
+    @State private var mode: ScenarioSession.Mode
     @State private var agentID: String?
     @State private var isExporting = false
+
+    init(session: ScenarioSession, mode: ScenarioSession.Mode = .chat) {
+        self.session = session
+        _mode = State(initialValue: mode)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -150,7 +155,33 @@ struct ScenarioDetailView: View {
 
 // MARK: - Previews
 
-#Preview("Scenario") {
+#Preview("Basics") {
+    ScenarioDetailView(session: ScenarioSession(scenario: .multiTurnChat))
+        .frame(width: 1_000, height: 720)
+}
+
+#Preview("Tools") {
     ScenarioDetailView(session: ScenarioSession(scenario: .repositoryResearch))
+        .frame(width: 1_000, height: 720)
+}
+
+// The next two are about what the model is sent, so they open in the inspector.
+#Preview("Prompt") {
+    ScenarioDetailView(session: ScenarioSession(scenario: .promptAnatomy), mode: .inspector)
+        .frame(width: 1_000, height: 720)
+}
+
+#Preview("Compaction") {
+    ScenarioDetailView(session: ScenarioSession(scenario: .llmSummary), mode: .inspector)
+        .frame(width: 1_000, height: 720)
+}
+
+#Preview("Failures") {
+    ScenarioDetailView(session: ScenarioSession(scenario: .endpointFailures))
+        .frame(width: 1_000, height: 720)
+}
+
+#Preview("Multiple agents") {
+    ScenarioDetailView(session: ScenarioSession(scenario: .coordinatorAndHelpers))
         .frame(width: 1_000, height: 720)
 }

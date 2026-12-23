@@ -27,3 +27,14 @@ struct GalleryPlaceholder: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
+
+// MARK: - Previews
+
+#Preview("Placeholder") {
+    GalleryPlaceholder(
+        title: "Pick a conversation",
+        systemImage: "sidebar.left",
+        message: "Choose a mocked scenario, or open a conversation saved as JSON."
+    )
+    .frame(width: 600, height: 400)
+}

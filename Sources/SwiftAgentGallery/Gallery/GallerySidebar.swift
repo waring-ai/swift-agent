@@ -109,3 +109,19 @@ struct ScenarioRow: View {
         return agents > 1 ? "\(turns) · \(agents) agents" : turns
     }
 }
+
+// MARK: - Previews
+
+#Preview("Sidebar") {
+    GallerySidebar(
+        gallery: GalleryStore(opened: [GalleryFixtures.openedContext]),
+        selection: .constant(.playground),
+        query: ""
+    )
+    .frame(width: 280, height: 1_160)
+}
+
+#Preview("Sidebar, filtered") {
+    GallerySidebar(gallery: GalleryStore(), selection: .constant(nil), query: "tool")
+        .frame(width: 280, height: 480)
+}

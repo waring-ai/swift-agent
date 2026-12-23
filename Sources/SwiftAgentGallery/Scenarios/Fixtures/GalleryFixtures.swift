@@ -73,6 +73,34 @@ enum GalleryFixtures {
         "- The team squashes commits before merging."
     ]
 
+    // MARK: - Opened files
+
+    /// A short conversation with a tool call, as if opened from a file.
+    static let openedContext: OpenedContext = {
+        let call = ToolCall(
+            id: "c1",
+            function: FunctionCall(name: "git__log", arguments: #"{"path":"Sources/Parser"}"#)
+        )
+        var context = AgentContext([roleSection, memorySection(), nowSection])
+        context.append(
+            ChatMessage(role: "user", content: "What changed in the parser last week?"),
+            turnID: "turn-a",
+            round: 1
+        )
+        context.append(ChatMessage(role: "assistant", tool_calls: [call]), turnID: "turn-a", round: 1)
+        context.append(
+            ChatMessage(role: "tool", content: commitLog, tool_call_id: call.id, name: "git__log"),
+            turnID: "turn-a",
+            round: 2
+        )
+        context.append(
+            ChatMessage(role: "assistant", content: "Three commits: two tokenizer fixes and a new set of tests."),
+            turnID: "turn-a",
+            round: 2
+        )
+        return OpenedContext(name: "parser-review.json", context: context)
+    }()
+
     // MARK: - Tools
 
     static let repositoryTools = [readFile, gitLog, searchCode, runTests]

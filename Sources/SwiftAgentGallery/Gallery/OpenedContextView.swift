@@ -28,3 +28,10 @@ struct OpenedContextView: View {
         }
     }
 }
+
+// MARK: - Previews
+
+#Preview("Opened context") {
+    OpenedContextView(document: GalleryFixtures.openedContext, onClose: {})
+        .frame(width: 1_000, height: 720)
+}
