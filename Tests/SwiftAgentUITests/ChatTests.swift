@@ -260,6 +260,40 @@ final class AgentChatSessionTests: XCTestCase {
         XCTAssertEqual(session.spend.usd, 0.5)
     }
 
+    func testHelpersShowWhileTheyWork() async {
+        let holder = SessionHolder()
+        let helper = DelegatedRun(agent: AgentIdentity(id: "h1", name: "Helper 1"), title: "Read A")
+        let session = AgentChatSession { context, prompt, observer in
+            let start = ToolCallStart(callID: "c1", name: "delegate", arguments: .object([:]))
+            let read = ToolCallStart(callID: "c2", name: "read", arguments: .object(["path": .string("A.swift")]))
+            await observer.onToolCallStarted?(start)
+            await observer.onDelegation?(start.id, .started([helper]))
+            await observer.onDelegation?(start.id, .toolStarted(run: "h1", read))
+            let running = await holder.session?.activeSteps
+            await observer.onDelegation?(start.id, .toolCompleted(run: "h1", ToolCallTrace(
+                id: read.id, name: "read", argsSummary: "", resultSummary: "struct A {}", ms: "0.1s"
+            )))
+            var done = helper
+            done.outcome = .finished
+            done.toolCalls = 1
+            await observer.onDelegation?(start.id, .finished(done))
+            await holder.record(running: running, finished: await holder.session?.activeSteps)
+            return try await Self.reply("Done.")(context, prompt, observer)
+        }
+        holder.session = session
+
+        session.send("Read A")
+        await session.waitUntilIdle()
+
+        let running = holder.running?.first
+        XCTAssertEqual(running?.title, "Delegated 1 task")
+        XCTAssertEqual(running?.helpers.first?.currentStep?.subject, "A.swift")
+        let finished = holder.finished?.first?.helpers.first
+        XCTAssertEqual(finished?.state, .succeeded)
+        XCTAssertNil(finished?.currentStep)
+        XCTAssertEqual(finished?.steps.map(\.state), [.succeeded])
+    }
+
     // MARK: - Context usage
 
     func testUsageIsKnownBeforeTheFirstTurnWhenTheCompactionIs() {

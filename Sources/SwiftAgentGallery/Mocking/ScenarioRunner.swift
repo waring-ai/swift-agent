@@ -34,7 +34,7 @@ enum ScenarioRunner {
             var context = run.context(for: agent.identity)
             switch step {
             case .turn(_, let content, let replies):
-                await client.load(replies)
+                await client.load(replies, helpers: agent.helperReplies)
                 do {
                     let result = try await AgentLoop.runConversationalTurn(
                         context: context,
@@ -45,6 +45,7 @@ enum ScenarioRunner {
                         connection: connection,
                         llm: recording,
                         provider: agent.provider,
+                        delegation: agent.delegation,
                         agent: agent.identity
                     )
                     context = result.context

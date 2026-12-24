@@ -21,8 +21,11 @@ actor ScriptedLLMClient: AgentLLMClient {
 
     private let latency: Duration
     private var replies: [MockReply] = []
+    /// The replies of helpers, which work at the same time and so can't share a queue, by agent id.
+    private var helperReplies: [String: [MockReply]] = [:]
     private var callCount = 0
-    private var previousMessages: [ChatMessage] = []
+    /// The last request's messages, by agent id.
+    private var previousMessages: [String: [ChatMessage]] = [:]
 
     // MARK: - Init
 
@@ -33,9 +36,10 @@ actor ScriptedLLMClient: AgentLLMClient {
 
     // MARK: - Scripting
 
-    /// Replaces the queue of replies the next turn requests take.
-    func load(_ replies: [MockReply]) {
+    /// Replaces the queue of replies the next turn requests take, and those of each helper in `helpers`.
+    func load(_ replies: [MockReply], helpers: [String: [MockReply]] = [:]) {
         self.replies = replies
+        helperReplies = helpers
     }
 
     // MARK: - AgentLLMClient
@@ -47,10 +51,10 @@ actor ScriptedLLMClient: AgentLLMClient {
         if request.metadata?.purpose == .compaction {
             return respond(to: request, with: ChatMessage(role: "assistant", content: Self.summary(of: request)))
         }
-        guard !replies.isEmpty else {
+        guard let reply = nextReply(for: request) else {
             return respond(to: request, with: ChatMessage(role: "assistant", content: Self.exhaustedReply))
         }
-        switch replies.removeFirst() {
+        switch reply {
         case .text(let text):
             return respond(to: request, with: ChatMessage(role: "assistant", content: text), finishReason: "stop")
         case .tools(let calls, let text):
@@ -66,6 +70,14 @@ actor ScriptedLLMClient: AgentLLMClient {
     }
 
     // MARK: - Helpers
+
+    private func nextReply(for request: ChatCompletionRequest) -> MockReply? {
+        if let id = request.metadata?.agent?.id, let own = helperReplies[id] {
+            helperReplies[id] = Array(own.dropFirst())
+            return own.first
+        }
+        return replies.isEmpty ? nil : replies.removeFirst()
+    }
 
     private func respond(
         to request: ChatCompletionRequest,
@@ -83,8 +95,9 @@ actor ScriptedLLMClient: AgentLLMClient {
     private func usage(for request: ChatCompletionRequest, reply: ChatMessage) -> Usage {
         let toolBytes = Self.encodedSize(request.tools)
         let messageBytes = request.messages.map { Self.encodedSize($0) }
-        let shared = zip(request.messages, previousMessages).prefix { $0 == $1 }.count
-        previousMessages = request.messages
+        let agentID = request.metadata?.agent?.id ?? ""
+        let shared = zip(request.messages, previousMessages[agentID] ?? []).prefix { $0 == $1 }.count
+        previousMessages[agentID] = request.messages
 
         let promptTokens = (toolBytes + messageBytes.reduce(0, +)) / 4
         let cachedTokens = shared > 0 ? (toolBytes + messageBytes.prefix(shared).reduce(0, +)) / 4 : 0

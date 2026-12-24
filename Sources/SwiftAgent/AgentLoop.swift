@@ -49,6 +49,9 @@ public struct AgentLoopObserver: Sendable {
     /// request, before each `onContextUpdate` for the conversation that one carries, and when the turn ends. Not called
     /// when the compaction strategy has no such point (see `AgentContextCompactor.contextUsage`).
     public var onContextUsage: (@Sendable (ContextUsage) async -> Void)?
+    /// Called as the helpers of a `delegate` call start, use tools and finish, with the `ToolCallStart.id` of that call.
+    /// What helpers spend goes to `onSpend` like the turn's own spend; their tool calls come only here.
+    public var onDelegation: (@Sendable (ToolCallStart.ID, DelegationEvent) async -> Void)?
 
     public init(
         checkBudget: (@Sendable () async -> String?)? = nil,
@@ -58,7 +61,8 @@ public struct AgentLoopObserver: Sendable {
         onToolCallStarted: (@Sendable (ToolCallStart) async -> Void)? = nil,
         onContextUpdate: (@Sendable (AgentContext) async -> Void)? = nil,
         onCompactionFailure: (@Sendable (String) async -> Void)? = nil,
-        onContextUsage: (@Sendable (ContextUsage) async -> Void)? = nil
+        onContextUsage: (@Sendable (ContextUsage) async -> Void)? = nil,
+        onDelegation: (@Sendable (ToolCallStart.ID, DelegationEvent) async -> Void)? = nil
     ) {
         self.checkBudget = checkBudget
         self.onSpend = onSpend
@@ -68,6 +72,7 @@ public struct AgentLoopObserver: Sendable {
         self.onContextUpdate = onContextUpdate
         self.onCompactionFailure = onCompactionFailure
         self.onContextUsage = onContextUsage
+        self.onDelegation = onDelegation
     }
 
     /// Reports how full `context` is under `compaction`, measuring it only when someone is listening.
@@ -160,6 +165,11 @@ public enum AgentLoop {
     /// the model still wants another. Without it, the default, the turn runs
     /// until the model is done, the observer reports the budget spent or the
     /// task is cancelled.
+    ///
+    /// `delegation` offers the `delegate` tool, which gives tasks to helpers
+    /// that work at the same time (see `AgentDelegation`). It takes the place
+    /// of any tool of that name the provider has. What helpers spend counts in
+    /// the result's `spend`.
     public static func runConversationalTurn(
         context: AgentContext,
         userPrompt: String,
@@ -171,6 +181,7 @@ public enum AgentLoop {
         connection: LLMSnapshot,
         llm: any AgentLLMClient,
         provider: any AgentToolProvider,
+        delegation: AgentDelegation? = nil,
         observer: AgentLoopObserver = AgentLoopObserver(),
         agent: AgentIdentity? = nil
     ) async throws -> AgentTurnResult {
@@ -185,6 +196,7 @@ public enum AgentLoop {
             connection: connection,
             llm: llm,
             provider: provider,
+            delegation: delegation,
             observer: observer,
             agent: agent
         )
@@ -208,6 +220,7 @@ public enum AgentLoop {
         connection: LLMSnapshot,
         llm: any AgentLLMClient,
         provider: any AgentToolProvider,
+        delegation: AgentDelegation? = nil,
         observer: AgentLoopObserver = AgentLoopObserver(),
         agent: AgentIdentity? = nil
     ) async throws -> AgentTurnResult {
@@ -230,6 +243,20 @@ public enum AgentLoop {
         var emptyReplies = 0
         /// The last round to go without compaction, after an attempt that failed.
         var compactionPausedThrough = 0
+        let delegationRunner = delegation.map {
+            DelegationRunner(
+                delegation: $0,
+                model: model,
+                temperature: temperature,
+                maxConcurrentToolCalls: maxConcurrentToolCalls,
+                compaction: compaction,
+                connection: connection,
+                llm: llm,
+                provider: provider,
+                observer: observer,
+                agent: agent
+            )
+        }
 
         while true {
             if Task.isCancelled { throw AgentLoopError.cancelled }
@@ -244,7 +271,12 @@ public enum AgentLoop {
             iterations += 1
 
             let priorHistory = conversation.history
-            var round = await composeRound(provider: provider, compaction: compaction, withdrawn: withdrawn)
+            var round = await composeRound(
+                provider: provider,
+                compaction: compaction,
+                delegation: delegation,
+                withdrawn: withdrawn
+            )
             // As the last request went, so an in-conversation summary repeats its prompt and tools.
             if compaction.offersArchive(projection: compaction.compact(priorHistory), canonical: priorHistory) {
                 round.addArchive()
@@ -365,6 +397,7 @@ public enum AgentLoop {
                             history: compaction.usesSearchableHistory || round.offersArchive
                                 ? ContextHistoryTools(entries: conversation.entries.dropLast()) : nil,
                             loadedSkillIDs: AgentSkillTool.loadedSkillIDs(in: compactionResult.requestMessages),
+                            delegation: delegationRunner,
                             observer: observer
                         ),
                         withdrawn: &withdrawn,
@@ -372,7 +405,7 @@ public enum AgentLoop {
                         into: &outcomes
                     )
                 } catch {
-                    // Only cancellation gets here. The calls that finished did their work, so the host is told of them.
+                    // Only cancellation and a budget helpers spent get here. The calls that finished did their work, so the host is told of them.
                     conversation.append(outcomes, answering: calls, turnID: turnID, round: iterations)
                     conversation.answerPendingToolCalls(with: AgentContext.interruptedToolResult)
                     await observer.reportUsage(of: conversation, under: compaction, lastPromptTokens: lastPromptTokens)
@@ -380,6 +413,7 @@ public enum AgentLoop {
                     throw error
                 }
                 traces.append(contentsOf: outcomes.map(\.trace))
+                spend += Spend.sum(outcomes.flatMap(\.delegation).map(\.spend))
                 conversation.append(outcomes, answering: calls, turnID: turnID, round: iterations)
                 await observer.reportUsage(of: conversation, under: compaction, lastPromptTokens: lastPromptTokens)
                 await observer.onContextUpdate?(conversation)
@@ -442,6 +476,7 @@ public enum AgentLoop {
         connection: LLMSnapshot,
         llm: any AgentLLMClient,
         provider: any AgentToolProvider,
+        delegation: AgentDelegation? = nil,
         observer: AgentLoopObserver = AgentLoopObserver(),
         agent: AgentIdentity? = nil
     ) async throws -> AgentTurnResult {
@@ -456,6 +491,7 @@ public enum AgentLoop {
             connection: connection,
             llm: llm,
             provider: provider,
+            delegation: delegation,
             observer: observer,
             agent: agent
         )
@@ -474,12 +510,13 @@ public enum AgentLoop {
         compaction: any AgentContextCompactor = AgentCompactionStrategy.archive(),
         connection: LLMSnapshot,
         provider: any AgentToolProvider,
+        delegation: AgentDelegation? = nil,
         agent: AgentIdentity? = nil
     ) async -> ChatCompletionRequest {
         let turnID = UUID().uuidString
         var conversation = context
         conversation.beginTurn(with: userContent, turnID: turnID)
-        var round = await composeRound(provider: provider, compaction: compaction)
+        var round = await composeRound(provider: provider, compaction: compaction, delegation: delegation)
         let projection = compaction.compact(conversation.history)
         if compaction.offersArchive(projection: projection, canonical: conversation.history) {
             round.addArchive()
@@ -537,9 +574,13 @@ public enum AgentLoop {
     static func composeRound(
         provider: any AgentToolProvider,
         compaction: any AgentContextCompactor = AgentCompactionStrategy.none,
+        delegation: AgentDelegation? = nil,
         withdrawn: Set<String> = []
     ) async -> Round {
         var prompt = await provider.context()
+        if let delegation, !delegation.guidance.isEmpty {
+            prompt.insertByStability(delegation.guidanceSection)
+        }
         let skills = await provider.availableSkills()
         let skillTool = AgentSkillTool(skills: skills)
 
@@ -552,6 +593,10 @@ public enum AgentLoop {
         if compaction.usesSearchableHistory {
             tools.removeAll { ContextHistoryTools.names.contains($0.name) }
             tools.append(contentsOf: ContextHistoryTools.definitions)
+        }
+        if let delegation {
+            tools.removeAll { $0.name == AgentDelegation.toolName }
+            tools.append(delegation.definition)
         }
         if !skills.isEmpty, !tools.contains(where: { $0.name == AgentSkill.loadToolName }) {
             tools.append(contentsOf: skillTool.definitions)
@@ -660,7 +705,8 @@ public extension AgentLoop {
     /// in-conversation summary (`LLMSummaryConfig.inConversationSummary`) sends
     /// the turns' prompt and tools: the request is then the last turn's with the
     /// summary directive after it, and the provider serves it from its prompt
-    /// cache. Without one, the summary is a standalone transcript.
+    /// cache. Without one, the summary is a standalone transcript. Pass their
+    /// `delegation` too, whose tool those requests offered.
     static func compact(
         history: [ChatMessage],
         model: String,
@@ -668,6 +714,7 @@ public extension AgentLoop {
         connection: LLMSnapshot,
         llm: any AgentLLMClient,
         provider: (any AgentToolProvider)? = nil,
+        delegation: AgentDelegation? = nil,
         agent: AgentIdentity? = nil
     ) async throws -> AgentCompactionResult {
         try await compaction.compactNow(
@@ -677,7 +724,13 @@ public extension AgentLoop {
             llm: AttributingLLMClient(base: llm, metadata: AgentRequestMetadata(
                 agent: agent, turnID: UUID().uuidString, purpose: .compaction
             )),
-            turnContext: await compactionContext(prompt: nil, history: history, compaction: compaction, provider: provider)
+            turnContext: await compactionContext(
+                prompt: nil,
+                history: history,
+                compaction: compaction,
+                provider: provider,
+                delegation: delegation
+            )
         )
     }
 
@@ -696,6 +749,7 @@ public extension AgentLoop {
         connection: LLMSnapshot,
         llm: any AgentLLMClient,
         provider: (any AgentToolProvider)? = nil,
+        delegation: AgentDelegation? = nil,
         agent: AgentIdentity? = nil
     ) async throws -> AgentContextCompactionResult {
         let turnID = UUID().uuidString
@@ -710,7 +764,8 @@ public extension AgentLoop {
                 prompt: context,
                 history: context.history,
                 compaction: compaction,
-                provider: provider
+                provider: provider,
+                delegation: delegation
             )
         )
         var compacted = context
@@ -733,10 +788,11 @@ public extension AgentLoop {
         prompt: AgentContext?,
         history: [ChatMessage],
         compaction: any AgentContextCompactor,
-        provider: (any AgentToolProvider)?
+        provider: (any AgentToolProvider)?,
+        delegation: AgentDelegation?
     ) async -> AgentCompactionContext {
         guard let provider else { return AgentCompactionContext() }
-        var round = await composeRound(provider: provider)
+        var round = await composeRound(provider: provider, delegation: delegation)
         if compaction.offersArchive(projection: compaction.compact(history), canonical: history) {
             round.addArchive()
         }

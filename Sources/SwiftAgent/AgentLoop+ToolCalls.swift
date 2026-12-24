@@ -22,6 +22,8 @@ extension AgentLoop {
         /// returns a pointer to that copy instead of the whole text.
         var loadedSkillIDs: Set<String>
         var history: ContextHistoryTools?
+        /// Answers `delegate` calls; nil when the turn doesn't offer the tool.
+        var delegation: DelegationRunner?
         var observer: AgentLoopObserver
 
         init(
@@ -31,6 +33,7 @@ extension AgentLoop {
             skillTool: AgentSkillTool,
             history: ContextHistoryTools? = nil,
             loadedSkillIDs: Set<String> = [],
+            delegation: DelegationRunner? = nil,
             observer: AgentLoopObserver
         ) {
             self.history = history
@@ -45,6 +48,7 @@ extension AgentLoop {
             self.skills = skills
             self.skillTool = skillTool
             self.loadedSkillIDs = loadedSkillIDs
+            self.delegation = delegation
             self.observer = observer
         }
     }
@@ -55,6 +59,8 @@ extension AgentLoop {
         var trace: ToolCallTrace
         /// Whether the provider reported the tool gone, so it is withdrawn for the rest of the turn.
         var withdrawsTool: Bool
+        /// The helpers a `delegate` call ran.
+        var delegation: [DelegatedRun] = []
     }
 
     /// A tool call with its arguments read, ready to start.
@@ -157,7 +163,7 @@ extension AgentLoop {
     }
 
     /// Runs one call and reports its trace. Failures become `ERROR:` results the model can read; only cancellation
-    /// is thrown.
+    /// and a budget that helpers spent are thrown.
     private static func runToolCall(
         _ pending: PendingToolCall,
         in round: ToolRound,
@@ -168,6 +174,7 @@ extension AgentLoop {
         let name = pending.start.name
         let arguments = pending.start.arguments
         var withdrawsTool = false
+        var delegation: [DelegatedRun] = []
 
         let result: AgentToolResult
         if pending.isMalformed {
@@ -187,6 +194,10 @@ extension AgentLoop {
             }
         } else if let history = round.history, ContextHistoryTools.names.contains(name) {
             result = AgentToolResult(text: history.call(name, arguments: arguments))
+        } else if name == AgentDelegation.toolName, let runner = round.delegation {
+            let outcome = try await runner.run(pending.start)
+            result = outcome.result
+            delegation = outcome.runs
         } else if withdrawn.contains(name) {
             result = "ERROR: \(AgentToolUnavailableError(name: name)) It has been removed from your tools."
         } else if round.allowedNames.contains(name) {
@@ -211,6 +222,6 @@ extension AgentLoop {
             ms: formatDuration(callStart.duration(to: clock.now))
         )
         await round.observer.onToolCallComplete?(trace)
-        return ToolCallOutcome(result: result, trace: trace, withdrawsTool: withdrawsTool)
+        return ToolCallOutcome(result: result, trace: trace, withdrawsTool: withdrawsTool, delegation: delegation)
     }
 }

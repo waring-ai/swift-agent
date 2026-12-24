@@ -78,6 +78,19 @@ final class GalleryScenarioTests: XCTestCase {
         XCTAssertEqual(store.exchanges(forAgent: "helper.tester").first?.request.model, "fast-small")
     }
 
+    func testDelegationScenarioKeepsEachHelpersOutcome() async throws {
+        let store = AgentInspectorStore(capacity: 1_000)
+        let run = await ScenarioRunner.run(.delegation, into: store)
+
+        let context = try XCTUnwrap(run.conversations.first?.context)
+        let helpers = ChatTimelineItem.items(in: context).flatMap { item -> [ChatHelper] in
+            if case .tools(let steps) = item.content { return steps.flatMap(\.helpers) }
+            return []
+        }
+        XCTAssertEqual(helpers.map(\.run.outcome), [.finished, .cutShort, .failed])
+        XCTAssertEqual(helpers.map(\.toolCount), [1, 2, 0])
+    }
+
     func testOpensExportedContextsAndPlainMessageArrays() throws {
         let context = AgentContext(history: [
             ChatMessage(role: "user", content: "Hello"),

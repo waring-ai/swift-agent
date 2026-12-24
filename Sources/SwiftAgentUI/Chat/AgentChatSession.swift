@@ -101,6 +101,7 @@ public final class AgentChatSession: ObservableObject {
         connection: LLMSnapshot,
         llm: any AgentLLMClient,
         provider: any AgentToolProvider,
+        delegation: AgentDelegation? = nil,
         compaction: any AgentContextCompactor = AgentCompactionStrategy.archive(),
         maxConcurrentToolCalls: Int = 1,
         maxIterations: Int? = nil,
@@ -119,6 +120,7 @@ public final class AgentChatSession: ObservableObject {
                 connection: connection,
                 llm: llm,
                 provider: provider,
+                delegation: delegation,
                 observer: observer,
                 agent: agent
             )
@@ -298,6 +300,9 @@ public final class AgentChatSession: ObservableObject {
             },
             onContextUsage: { [weak self] usage in
                 await self?.usageReported(usage, generation: generation)
+            },
+            onDelegation: { [weak self] call, event in
+                await self?.delegationChanged(event, call: call, generation: generation)
             }
         )
     }
@@ -323,14 +328,18 @@ public final class AgentChatSession: ObservableObject {
 
     private func toolStarted(_ start: ToolCallStart, generation: Int) {
         guard generation == self.generation else { return }
-        activeSteps.append(ChatToolStep(id: start.id.uuidString, name: start.name, arguments: start.arguments))
+        activeSteps.append(ChatToolStep(start))
     }
 
     private func toolFinished(_ trace: ToolCallTrace, generation: Int) {
         guard generation == self.generation,
               let index = activeSteps.firstIndex(where: { $0.id == trace.id.uuidString }) else { return }
-        activeSteps[index].state = ChatToolStep.state(of: trace.resultSummary)
-        activeSteps[index].result = trace.resultSummary
-        activeSteps[index].duration = trace.ms
+        activeSteps[index].finish(with: trace)
+    }
+
+    private func delegationChanged(_ event: DelegationEvent, call: ToolCallStart.ID, generation: Int) {
+        guard generation == self.generation,
+              let index = activeSteps.firstIndex(where: { $0.id == call.uuidString }) else { return }
+        activeSteps[index].apply(event)
     }
 }

@@ -23,7 +23,8 @@ enum GalleryCatalogue {
         .llmSummary,
         .searchableHistory,
         .endpointFailures,
-        .coordinatorAndHelpers
+        .coordinatorAndHelpers,
+        .delegation
     ]
 
     /// The scenarios of `category`, in sidebar order.

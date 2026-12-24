@@ -47,7 +47,8 @@ extension AgentContext {
                     name: call.function.name
                 ),
                 turnID: turnID,
-                round: round
+                round: round,
+                delegation: outcome.delegation.isEmpty ? nil : outcome.delegation
             )
         }
     }

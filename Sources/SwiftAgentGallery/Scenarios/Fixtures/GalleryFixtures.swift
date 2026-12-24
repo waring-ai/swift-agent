@@ -103,6 +103,15 @@ enum GalleryFixtures {
 
     // MARK: - Tools
 
+    /// A `delegate` call's arguments: two helpers that read and one that may run the tests.
+    static let delegatedTasks = #"""
+        {"tasks":[
+        {"title":"Read the tokenizer","instructions":"Read Sources/Parser/Tokenizer.swift and say how quotes are kept."},
+        {"title":"Find the commit","instructions":"List the commits to Sources/Parser and say which touched quotes."},
+        {"title":"Run the tests","instructions":"Run the tests and list what fails.","can_edit":true}
+        ]}
+        """#
+
     static let repositoryTools = [readFile, gitLog, searchCode, runTests]
 
     static let readFile = MockTool(

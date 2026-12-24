@@ -9,6 +9,45 @@
 import SwiftAgent
 
 extension MockScenario {
+    static let delegation: MockScenario = {
+        var agent = GalleryFixtures.researchAgent(identity: AgentIdentity(id: "delegator", name: "Lead agent"))
+        agent.delegation = AgentDelegation(maxRounds: 2)
+        agent.helperReplies = [
+            "delegator.helper-1": [
+                .calls(MockToolCall("files__read", #"{"path":"Sources/Parser/Tokenizer.swift"}"#)),
+                .text("Quotes toggle `isQuoted`, but the punctuation check also sees the closing quote and drops it.")
+            ],
+            "delegator.helper-2": [
+                .calls(MockToolCall("git__log", #"{"path":"Sources/Parser","since":"30d"}"#)),
+                .calls(MockToolCall("search__code", #"{"query":"isQuoted"}"#)),
+                .text("1f2e3d4 added quoted strings. Not checked: whether the grammar relies on them.")
+            ],
+            "delegator.helper-3": [
+                .failure(.api(503, "Overloaded"))
+            ]
+        ]
+        return MockScenario(
+            id: "agents.delegation",
+            title: "Delegating to helpers",
+            summary: """
+                One `delegate` call with three helpers working at the same time: one finishes, one runs out of rounds \
+                and reports what it has, and one fails. The conversation keeps a short record of each; their own \
+                requests are under Live. Try "Delegate a parser review" in the playground to watch helpers work.
+                """,
+            category: .agents,
+            systemImage: "arrow.triangle.branch",
+            steps: [
+                .turn(agent, "Work out why quoted strings break, and check the tests.", replies: [
+                    .calls(MockToolCall(AgentDelegation.toolName, GalleryFixtures.delegatedTasks)),
+                    .text("""
+                        The tokenizer drops the closing quote, since 1f2e3d4. The helper running the tests failed, so \
+                        that part is unchecked.
+                        """)
+                ])
+            ]
+        )
+    }()
+
     static let coordinatorAndHelpers: MockScenario = {
         // Small enough that these short conversations visibly fill their contexts.
         let compaction = AgentCompactionStrategy.archive(tokenThreshold: 250)

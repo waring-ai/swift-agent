@@ -22,13 +22,15 @@ final class ChatPlayground: ObservableObject {
         tools: GalleryFixtures.repositoryTools,
         // A small context, so a few questions fill it and the gauge can be seen to compact.
         compaction: .archive(tokenThreshold: 600),
-        maxConcurrentToolCalls: 4
+        maxConcurrentToolCalls: 4,
+        delegation: AgentDelegation()
     )
 
     static let suggestions = [
         "What changed in the parser recently?",
         "Read the tokenizer and its tests",
         "Why is a tokenizer test failing?",
+        "Delegate a parser review",
         "Simulate an outage"
     ]
 
@@ -58,6 +60,7 @@ final class ChatPlayground: ObservableObject {
             connection: ScenarioRunner.connection,
             llm: store.recording(PlaygroundLLMClient(latency: latency)),
             provider: agent.provider,
+            delegation: agent.delegation,
             compaction: agent.compaction,
             maxConcurrentToolCalls: agent.maxConcurrentToolCalls,
             agent: agent.identity

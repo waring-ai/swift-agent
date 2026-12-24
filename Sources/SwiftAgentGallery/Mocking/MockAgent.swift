@@ -17,6 +17,9 @@ struct MockAgent: Sendable {
     var skills: [AgentSkill] = []
     var compaction: AgentCompactionStrategy = .archive()
     var maxConcurrentToolCalls = 1
+    var delegation: AgentDelegation?
+    /// What the model answers each helper's rounds with, by the helper's agent id.
+    var helperReplies: [String: [MockReply]] = [:]
 
     /// The provider the loop asks for this agent's prompt, tools and skills each round.
     var provider: StaticAgentToolProvider {

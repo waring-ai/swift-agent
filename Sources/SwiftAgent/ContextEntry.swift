@@ -47,6 +47,8 @@ public struct ContextEntry: Sendable, Equatable, Codable, Identifiable {
     /// What a host-placed message is, for updates the host describes.
     public var section: ContextSection?
     public var state: State
+    /// The helpers behind a `delegate` call's result, for people to read; the model is sent only the message.
+    public var delegation: [DelegatedRun]?
 
     public init(
         id: String = UUID().uuidString,
@@ -54,7 +56,8 @@ public struct ContextEntry: Sendable, Equatable, Codable, Identifiable {
         turnID: String? = nil,
         round: Int? = nil,
         section: ContextSection? = nil,
-        state: State = .active
+        state: State = .active,
+        delegation: [DelegatedRun]? = nil
     ) {
         self.id = id
         self.kind = section == nil ? Kind(message) : .update
@@ -63,6 +66,7 @@ public struct ContextEntry: Sendable, Equatable, Codable, Identifiable {
         self.round = round
         self.section = section
         self.state = state
+        self.delegation = delegation
     }
 
     public var isActive: Bool { state == .active }

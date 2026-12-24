@@ -82,6 +82,13 @@ actor PlaygroundLLMClient: AgentLLMClient {
     // MARK: - Plans
 
     static func plan(for prompt: String) -> Plan {
+        if prompt.contains("delegate") || prompt.contains("helper") {
+            return Plan(
+                preamble: "Three separate parts, so I'll hand each to a helper.",
+                rounds: [[MockToolCall(AgentDelegation.toolName, GalleryFixtures.delegatedTasks)]],
+                answer: { _ in delegationAnswer }
+            )
+        }
         if prompt.contains("simulate") || prompt.contains("outage") {
             return Plan(failsOnce: true) { _ in
                 """
@@ -143,6 +150,7 @@ actor PlaygroundLLMClient: AgentLLMClient {
         - **"Read the tokenizer"** reads two files at once
         - **"Why is a test failing?"** runs the tests, then reads the code
         - **"Open the lexer"** asks for a file that doesn't exist
+        - **"Delegate a parser review"** gives three helpers a part each
         - **"Simulate an outage"** fails once, so you can retry
 
         Everything else is real: `AgentChatSession` runs each turn through `AgentLoop`. Turn on the inspector to see \
@@ -160,6 +168,16 @@ actor PlaygroundLLMClient: AgentLLMClient {
         ```
 
         Check for the quote first, and re-run `swift test --filter TokenizerTests`.
+        """
+
+    private static let delegationAnswer = """
+        All three helpers are back:
+
+        - The **tokenizer** keeps quoted strings whole with `isQuoted`
+        - `1f2e3d4` is the commit that added that
+        - `testKeepsQuotedStrings` **fails**: the closing quote is missing
+
+        Open the line above to see what each one did.
         """
 
     private static let testAnswer = """

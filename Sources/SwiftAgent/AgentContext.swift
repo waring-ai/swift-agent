@@ -272,6 +272,17 @@ public struct AgentContext: Sendable, Equatable, Codable {
         sections.append(section)
     }
 
+    /// Adds `section` before the first one that changes more often, so a provider's prompt cache keeps serving it when
+    /// that one changes.
+    mutating func insertByStability(_ section: ContextSection) {
+        let order: [ContextSection.Stability] = [.fixed, .session, .turn, .round]
+        let own = section.stability.flatMap(order.firstIndex) ?? 0
+        let index = sections.firstIndex { other in
+            other.stability.flatMap(order.firstIndex).map { $0 > own } ?? false
+        }
+        sections.insert(section, at: index ?? sections.endIndex)
+    }
+
     public func appending(_ section: ContextSection) -> AgentContext {
         var context = self
         context.append(section)
@@ -279,15 +290,23 @@ public struct AgentContext: Sendable, Equatable, Codable {
     }
 
     /// Adds `message` to the end of the conversation. `section` describes a
-    /// message the host placed there itself, such as an update.
+    /// message the host placed there itself, such as an update; `delegation`
+    /// holds the helpers behind a `delegate` call's result.
     @discardableResult
     public mutating func append(
         _ message: ChatMessage,
         turnID: String? = nil,
         round: Int? = nil,
-        section: ContextSection? = nil
+        section: ContextSection? = nil,
+        delegation: [DelegatedRun]? = nil
     ) -> ContextEntry {
-        let entry = ContextEntry(message: message, turnID: turnID, round: round, section: section)
+        let entry = ContextEntry(
+            message: message,
+            turnID: turnID,
+            round: round,
+            section: section,
+            delegation: delegation
+        )
         entries.append(entry)
         return entry
     }

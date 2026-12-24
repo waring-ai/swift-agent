@@ -76,8 +76,9 @@ public struct ChatTimelineItem: Sendable, Equatable, Identifiable {
                 let steps = (entry.message.tool_calls ?? []).map { call in
                     ChatToolStep(
                         call: call,
-                        result: results[call.id].map { $0.content ?? "" },
-                        attachments: results[call.id]?.attachments ?? []
+                        result: results[call.id].map { $0.message.content ?? "" },
+                        attachments: results[call.id]?.message.attachments ?? [],
+                        helpers: (results[call.id]?.delegation ?? []).map { ChatHelper(run: $0) }
                     )
                 }
                 guard !steps.isEmpty else { continue }
@@ -111,11 +112,11 @@ public struct ChatTimelineItem: Sendable, Equatable, Identifiable {
 
     // MARK: - Helpers
 
-    private static func resultsByCallID(in entries: [ContextEntry]) -> [String: ChatMessage] {
-        var results: [String: ChatMessage] = [:]
+    private static func resultsByCallID(in entries: [ContextEntry]) -> [String: ContextEntry] {
+        var results: [String: ContextEntry] = [:]
         for entry in entries where entry.kind == .toolResult {
             if let callID = entry.message.tool_call_id {
-                results[callID] = entry.message
+                results[callID] = entry
             }
         }
         return results

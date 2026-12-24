@@ -321,6 +321,35 @@ The loop handles these itself:
 
 `AgentLoop.compact`, which a host calls itself, still throws when the summary request fails.
 
+### Delegating to helpers
+
+Pass an `AgentDelegation` and the agent gets a `delegate` tool, which gives separate tasks to helpers that work at the
+same time and returns their reports once all are done:
+
+```swift
+try await AgentLoop.runConversationalTurn(context: context, userPrompt: prompt, model: model,
+                                          connection: connection, llm: client, provider: provider,
+                                          delegation: AgentDelegation(maxTasks: 4, maxRounds: 40))
+```
+
+A helper starts with an empty conversation and the agent's own prompt, tools and skills. It can't delegate further, and
+gets only the tools marked `isReadOnly` unless its task says `can_edit`. The loop answers the tool itself, in place of
+any `delegate` tool the provider has. `AgentDelegation` also sets:
+
+- `model` and `compaction`, where helpers should differ from the agent
+- `guidance` in the agent's prompt, and `helperGuidance` in each helper's
+- `helperProvider`, for helpers that need a provider with state of their own
+- `onTranscript`, to keep a helper's whole conversation, which is otherwise dropped
+
+Helpers belong to the turn. Their spend reaches `onSpend` and the result's `spend`, and a spent budget or cancelling the
+turn stops them. One that runs out of rounds is asked for what it has; one that fails says so in its report and the others
+go on. `onDelegation` reports what they do as they do it.
+
+The conversation keeps a `DelegatedRun` for each helper on the result's entry (`ContextEntry.delegation`): its task,
+outcome, number of tool calls, time, spend and report. It is never sent to the model. The chat shows the helpers while
+they work, and opens each into its tool calls and report; after the turn, only the number of tool calls is kept.
+`AgentChatSession` takes a `delegation` too.
+
 ### Images and files from tools
 
 A tool returns text from `call`. To return an image or a file as well, implement `callResult` and return an

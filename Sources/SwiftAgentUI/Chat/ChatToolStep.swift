@@ -33,6 +33,8 @@ public struct ChatToolStep: Sendable, Equatable, Identifiable {
     public var attachments: [ChatAttachment]
     /// How long the call took, formatted, when known.
     public var duration: String?
+    /// The helpers a `delegate` call gave tasks to.
+    public var helpers: [ChatHelper]
 
     // MARK: - Init
 
@@ -43,7 +45,8 @@ public struct ChatToolStep: Sendable, Equatable, Identifiable {
         state: State = .running,
         result: String? = nil,
         attachments: [ChatAttachment] = [],
-        duration: String? = nil
+        duration: String? = nil,
+        helpers: [ChatHelper] = []
     ) {
         self.id = id
         self.name = name
@@ -52,10 +55,21 @@ public struct ChatToolStep: Sendable, Equatable, Identifiable {
         self.result = result
         self.attachments = attachments
         self.duration = duration
+        self.helpers = helpers
+    }
+
+    /// The step for a call that just started.
+    init(_ start: ToolCallStart) {
+        self.init(id: start.id.uuidString, name: start.name, arguments: start.arguments)
     }
 
     /// The step for `call`, finished with `result` and its `attachments` when there is one.
-    public init(call: ToolCall, result: String?, attachments: [ChatAttachment] = []) {
+    public init(
+        call: ToolCall,
+        result: String?,
+        attachments: [ChatAttachment] = [],
+        helpers: [ChatHelper] = []
+    ) {
         let arguments = JSONValue.parse(call.function.arguments) ?? .string(call.function.arguments)
         self.init(
             id: call.id,
@@ -63,8 +77,16 @@ public struct ChatToolStep: Sendable, Equatable, Identifiable {
             arguments: arguments,
             state: result.map(Self.state(of:)) ?? .running,
             result: result,
-            attachments: attachments
+            attachments: attachments,
+            helpers: helpers
         )
+    }
+
+    /// Records the call's outcome.
+    mutating func finish(with trace: ToolCallTrace) {
+        state = Self.state(of: trace.resultSummary)
+        result = trace.resultSummary
+        duration = trace.ms
     }
 
     // MARK: - Reading
@@ -78,8 +100,12 @@ public struct ChatToolStep: Sendable, Equatable, Identifiable {
         return String(name[..<range.lowerBound])
     }
 
-    /// The tool's name as words, such as "Search context history" for `search_context_history`.
+    /// The tool's name as words, such as "Search context history" for `search_context_history`, or how many tasks a
+    /// call delegated.
     public var title: String {
+        if !helpers.isEmpty {
+            return helpers.count == 1 ? "Delegated 1 task" : "Delegated \(helpers.count) tasks"
+        }
         let words = shortName.replacingOccurrences(of: "_", with: " ").replacingOccurrences(of: "-", with: " ")
             .split(separator: " ")
             .map { Self.spelledWords[String($0)] ?? String($0) }

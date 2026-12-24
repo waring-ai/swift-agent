@@ -35,10 +35,18 @@ public struct ChatToolActivity: View {
             if isExpanded {
                 VStack(alignment: .leading, spacing: 2) {
                     ForEach(steps) { step in
-                        ChatToolStepRow(step: step)
+                        if step.helpers.isEmpty {
+                            ChatToolStepRow(step: step)
+                        } else {
+                            ChatDelegationRow(step: step)
+                        }
                     }
                 }
                 .padding(.top, 6)
+            } else if let running, !running.helpers.isEmpty {
+                // Helpers can work for minutes, so what they are doing shows without opening the activity.
+                ChatHelperList(helpers: running.helpers)
+                    .padding(.top, 6)
             }
         }
         .padding(.horizontal, 10)
@@ -78,10 +86,19 @@ public struct ChatToolActivity: View {
 
     private var running: ChatToolStep? { steps.last { $0.state == .running } }
 
-    private var failures: Int { steps.filter { $0.state == .failed }.count }
+    /// The calls that failed, counting a delegation as its helpers.
+    private var failures: Int {
+        steps.map { step in
+            step.helpers.isEmpty ? (step.state == .failed ? 1 : 0) : step.helpers.filter { $0.state == .failed }.count
+        }.reduce(0, +)
+    }
 
     private var headline: String {
         if let running {
+            if !running.helpers.isEmpty {
+                let done = running.helpers.filter { !$0.isRunning }.count
+                return "\(customTitle(running) ?? running.title) · \(done) done"
+            }
             let title = customTitle(running) ?? running.title
             return running.subject.map { "\(title) \(($0 as NSString).lastPathComponent)…" } ?? "\(title)…"
         }
