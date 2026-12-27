@@ -49,6 +49,8 @@ public struct ContextEntry: Sendable, Equatable, Codable, Identifiable {
     public var state: State
     /// The helpers behind a `delegate` call's result, for people to read; the model is sent only the message.
     public var delegation: [DelegatedRun]?
+    /// The meter first sent with this result. Reusing it keeps subsequent request prefixes stable.
+    var contextMeter: String?
 
     public init(
         id: String = UUID().uuidString,

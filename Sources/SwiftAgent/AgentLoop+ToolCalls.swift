@@ -22,6 +22,8 @@ extension AgentLoop {
         /// returns a pointer to that copy instead of the whole text.
         var loadedSkillIDs: Set<String>
         var history: ContextHistoryTools?
+        /// Only results visible before this batch may be selected.
+        var archiveCandidates: [ChatMessage]?
         /// Answers `delegate` calls; nil when the turn doesn't offer the tool.
         var delegation: DelegationRunner?
         var observer: AgentLoopObserver
@@ -32,11 +34,13 @@ extension AgentLoop {
             skills: [AgentSkill],
             skillTool: AgentSkillTool,
             history: ContextHistoryTools? = nil,
+            archiveCandidates: [ChatMessage]? = nil,
             loadedSkillIDs: Set<String> = [],
             delegation: DelegationRunner? = nil,
             observer: AgentLoopObserver
         ) {
             self.history = history
+            self.archiveCandidates = archiveCandidates
             self.provider = provider
             self.allowedNames = Set(tools.map(\.name))
             var readOnlyNames = Set(tools.filter(\.isReadOnly).map(\.name))
@@ -192,6 +196,8 @@ extension AgentLoop {
                 if error is CancellationError { throw error }
                 result = "ERROR: \(error)"
             }
+        } else if name == ContextArchiveTool.name, let candidates = round.archiveCandidates {
+            result = AgentToolResult(text: ContextArchiveTool.call(arguments, in: candidates))
         } else if let history = round.history, ContextHistoryTools.names.contains(name) {
             result = AgentToolResult(text: history.call(name, arguments: arguments))
         } else if name == AgentDelegation.toolName, let runner = round.delegation {

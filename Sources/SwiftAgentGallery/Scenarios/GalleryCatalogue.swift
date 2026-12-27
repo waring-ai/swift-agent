@@ -22,6 +22,7 @@ enum GalleryCatalogue {
         .observationMasking,
         .llmSummary,
         .searchableHistory,
+        .selfManaged,
         .endpointFailures,
         .coordinatorAndHelpers,
         .delegation

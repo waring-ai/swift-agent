@@ -231,7 +231,7 @@ measures it against its own trigger, so 100% always means that compaction is due
 
 | Strategy | What fills up |
 | --- | --- |
-| `archive` | Estimated tokens of the messages the next request sends, against `tokenThreshold`. |
+| `archive`, `selfManaged` | Estimated message tokens against the automatic `tokenThreshold`, excluding meter and ID labels. |
 | `llmSummary`, `hybrid` | Tool-calling rounds since the last summary, or prompt tokens against `tokenThreshold` when that is nearer. |
 | `none`, `searchableHistory`, `observationMasking` | Nothing: they have no point at which they compact, so there is no percentage and the views leave it out. |
 
@@ -275,6 +275,33 @@ as with `.none`. Nothing is deleted: the originals stay in the context's entries
 ```swift
 compaction: AgentCompactionStrategy.archive(tokenThreshold: 120_000, tailTurns: 5)
 ```
+
+### Self-managed compaction (opt-in)
+
+```swift
+compaction: AgentCompactionStrategy.selfManaged()
+```
+
+This enables model-directed archiving on top of `archive`. The model can retire a build log as soon as it has
+the diagnosis, even within the most recent three tool rounds. The same automatic archive and summary fallback
+still applies. Set `tokenThreshold`, `tailTurns` and `summarizerModel` as for `archive`.
+
+The loop offers `archive_context`, `read_context_history` and `search_context_history` from the first request.
+Eligible results show an archive ID and estimated savings. A model can select several at once with
+`archive_context {"ids":["call_1","call_3"]}`. The next request replaces those results with pointers.
+An unknown or ambiguous ID fails the whole batch. Attachments, skill loads and results shorter than their
+pointers cannot be selected. To recover an original, call `read_context_history {"id":"call_1"}`.
+
+After a tool round the model sees the estimated message size against the automatic threshold, elapsed time,
+and turn usage and cost when available. The threshold excludes system prompts and tool schemas. Choose it
+with headroom for the model's context window. Earlier meter readings stay fixed for prompt caching.
+
+Save the returned `AgentContext` to retain the original results, selections and readings across sessions.
+Selections also replay from plain message history while the corresponding results and archive calls remain
+active. The original conversation stays available to history tools after a summary when using `AgentContext`.
+
+Try **Self-managed context** in the Gallery to inspect an archive and a later read. Each edit can invalidate
+the cached prompt from the first selected result onward, so compare billed cost as well as tokens.
 
 ### Searchable history compaction
 

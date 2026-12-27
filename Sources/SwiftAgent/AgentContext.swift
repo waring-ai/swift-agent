@@ -311,6 +311,13 @@ public struct AgentContext: Sendable, Equatable, Codable {
         return entry
     }
 
+    /// Store the round's feedback once, outside the tool's original message.
+    mutating func recordMeter(_ text: @autoclosure () -> String) {
+        guard let last = entries.indices.last, entries[last].isActive,
+              entries[last].kind == .toolResult, entries[last].contextMeter == nil else { return }
+        entries[last].contextMeter = text()
+    }
+
     /// What a tool call the conversation never answered is answered with by `answerPendingToolCalls()`.
     public static let unansweredToolResult = "ERROR: The turn ended before this tool ran."
 

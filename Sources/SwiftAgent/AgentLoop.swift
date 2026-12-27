@@ -278,7 +278,8 @@ public enum AgentLoop {
                 withdrawn: withdrawn
             )
             // As the last request went, so an in-conversation summary repeats its prompt and tools.
-            if compaction.offersArchive(projection: compaction.compact(priorHistory), canonical: priorHistory) {
+            if !round.offersArchive,
+               compaction.offersArchive(projection: compaction.compact(priorHistory), canonical: priorHistory) {
                 round.addArchive()
             }
             conversation.sections = round.sections
@@ -288,7 +289,7 @@ public enum AgentLoop {
             var toolDefs = round.tools
 
             let renderedSystem = conversation.render()
-            let turnContext = AgentCompactionContext(
+            var turnContext = AgentCompactionContext(
                 lastPromptTokens: lastPromptTokens,
                 systemPrompt: renderedSystem.isEmpty ? nil : renderedSystem,
                 tools: toolDefs.isEmpty ? nil : toolDefs.map(\.chatTool),
@@ -299,6 +300,9 @@ public enum AgentLoop {
                     entries: []
                 )
             )
+            if compaction.allowsModelArchiving {
+                turnContext.contextMeters = conversation.entries.filter(\.isActive).map(\.contextMeter)
+            }
             let compactionResult: AgentCompactionResult
             if iterations <= compactionPausedThrough {
                 compactionResult = projection(of: priorHistory, by: compaction)
@@ -348,12 +352,21 @@ public enum AgentLoop {
             let usage = compaction.contextUsage(of: conversation, lastPromptTokens: lastPromptTokens)
             if let usage {
                 await observer.onContextUsage?(usage)
+                if compaction.allowsModelArchiving {
+                    conversation.recordMeter(ContextArchiveTool.meter(
+                        usage: usage,
+                        spend: spend,
+                        round: iterations,
+                        elapsed: start.duration(to: clock.now)
+                    ))
+                }
             }
             let request = makeRequest(
                 conversation: conversation,
                 contextUsage: usage,
                 projection: compactionResult.requestMessages,
                 isHistorySuffix: compaction.usesSearchableHistory,
+                allowsModelArchiving: compaction.allowsModelArchiving,
                 tools: toolDefs.map(\.chatTool),
                 model: model,
                 temperature: temperature,
@@ -396,6 +409,7 @@ public enum AgentLoop {
                             skillTool: skillTool,
                             history: compaction.usesSearchableHistory || round.offersArchive
                                 ? ContextHistoryTools(entries: conversation.entries.dropLast()) : nil,
+                            archiveCandidates: compaction.allowsModelArchiving ? compactionResult.requestMessages : nil,
                             loadedSkillIDs: AgentSkillTool.loadedSkillIDs(in: compactionResult.requestMessages),
                             delegation: delegationRunner,
                             observer: observer
@@ -518,7 +532,7 @@ public enum AgentLoop {
         conversation.beginTurn(with: userContent, turnID: turnID)
         var round = await composeRound(provider: provider, compaction: compaction, delegation: delegation)
         let projection = compaction.compact(conversation.history)
-        if compaction.offersArchive(projection: projection, canonical: conversation.history) {
+        if !round.offersArchive, compaction.offersArchive(projection: projection, canonical: conversation.history) {
             round.addArchive()
         }
         conversation.sections = round.sections
@@ -528,6 +542,7 @@ public enum AgentLoop {
             contextUsage: compaction.contextUsage(of: conversation),
             projection: projection,
             isHistorySuffix: compaction.usesSearchableHistory,
+            allowsModelArchiving: compaction.allowsModelArchiving,
             tools: round.tools.map(\.chatTool),
             model: model,
             temperature: temperature,
@@ -559,7 +574,9 @@ public enum AgentLoop {
 
         /// Whether the round offers the archive's history tools and guidance.
         var offersArchive: Bool {
-            sections.contains { $0.id == ArchiveCompactor.guidanceSection.id }
+            sections.contains {
+                $0.id == ArchiveCompactor.guidanceSection.id || $0.id == ContextArchiveTool.guidance.id
+            }
         }
 
         /// Adds the history tools and the guidance for reading archived results back.
@@ -590,7 +607,12 @@ public enum AgentLoop {
         }
 
         var tools = await provider.availableTools().filter { !withdrawn.contains($0.name) }
-        if compaction.usesSearchableHistory {
+        if compaction.allowsModelArchiving {
+            prompt.append(ContextArchiveTool.guidance)
+            tools.removeAll { $0.name == ContextArchiveTool.name }
+            tools.append(ContextArchiveTool.definition)
+        }
+        if compaction.usesSearchableHistory || compaction.allowsModelArchiving {
             tools.removeAll { ContextHistoryTools.names.contains($0.name) }
             tools.append(contentsOf: ContextHistoryTools.definitions)
         }
@@ -616,6 +638,7 @@ public enum AgentLoop {
         contextUsage: ContextUsage? = nil,
         projection: [ChatMessage],
         isHistorySuffix: Bool = false,
+        allowsModelArchiving: Bool = false,
         tools: [ChatTool],
         model: String,
         temperature: Double,
@@ -636,8 +659,10 @@ public enum AgentLoop {
             ? Array(conversation.entries.filter(\.isActive).suffix(projection.count))
             : conversation.align(projection)
         var window = ContextWindow()
-        for (position, message) in projection.enumerated() {
+        for (position, original) in projection.enumerated() {
             let entry = aligned?[position]
+            let message = allowsModelArchiving
+                ? ContextArchiveTool.annotate(original, meter: entry?.contextMeter) : original
             if let entry {
                 window.slots.append(ContextWindow.Slot(
                     message: messages.count,
@@ -792,8 +817,13 @@ public extension AgentLoop {
         delegation: AgentDelegation?
     ) async -> AgentCompactionContext {
         guard let provider else { return AgentCompactionContext() }
-        var round = await composeRound(provider: provider, delegation: delegation)
-        if compaction.offersArchive(projection: compaction.compact(history), canonical: history) {
+        var round = await composeRound(
+            provider: provider,
+            compaction: compaction.allowsModelArchiving ? compaction : AgentCompactionStrategy.none,
+            delegation: delegation
+        )
+        if !round.offersArchive,
+           compaction.offersArchive(projection: compaction.compact(history), canonical: history) {
             round.addArchive()
         }
         let sent = prompt.flatMap { $0.isEmpty ? nil : $0 }
@@ -804,10 +834,15 @@ public extension AgentLoop {
             entries: []
         )
         let rendered = sections.render()
-        return AgentCompactionContext(
+        var turnContext = AgentCompactionContext(
             systemPrompt: rendered.isEmpty ? nil : rendered,
             tools: round.tools.isEmpty ? nil : round.tools.map(\.chatTool),
             prompt: sections
         )
+        if compaction.allowsModelArchiving {
+            turnContext.contextMeters = prompt?.entries.filter(\.isActive).map(\.contextMeter)
+                ?? Array(repeating: nil, count: history.count)
+        }
+        return turnContext
     }
 }

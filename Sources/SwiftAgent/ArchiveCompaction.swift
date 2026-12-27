@@ -23,6 +23,8 @@ public struct ArchiveConfig: Codable, Sendable, Equatable {
     /// Optional model for summaries. When `nil`, the turn's own model summarizes within the conversation, so the
     /// provider serves the folded history from its prompt cache.
     public var summarizerModel: String?
+    /// Whether the model can also archive completed text results before the automatic threshold.
+    public var allowsModelArchiving: Bool
 
     public static let defaultTokenThreshold = 250_000
     public static let defaultTailTurns = 3
@@ -30,15 +32,17 @@ public struct ArchiveConfig: Codable, Sendable, Equatable {
     public init(
         tokenThreshold: Int = Self.defaultTokenThreshold,
         tailTurns: Int = Self.defaultTailTurns,
-        summarizerModel: String? = nil
+        summarizerModel: String? = nil,
+        allowsModelArchiving: Bool = false
     ) {
         self.tokenThreshold = max(1, tokenThreshold)
         self.tailTurns = max(1, tailTurns)
         self.summarizerModel = summarizerModel
+        self.allowsModelArchiving = allowsModelArchiving
     }
 
     private enum CodingKeys: String, CodingKey {
-        case tokenThreshold, tailTurns, summarizerModel
+        case tokenThreshold, tailTurns, summarizerModel, allowsModelArchiving
     }
 
     /// Fields left out decode as their defaults.
@@ -47,7 +51,8 @@ public struct ArchiveConfig: Codable, Sendable, Equatable {
         self.init(
             tokenThreshold: try container.decodeIfPresent(Int.self, forKey: .tokenThreshold) ?? Self.defaultTokenThreshold,
             tailTurns: try container.decodeIfPresent(Int.self, forKey: .tailTurns) ?? Self.defaultTailTurns,
-            summarizerModel: try container.decodeIfPresent(String.self, forKey: .summarizerModel)
+            summarizerModel: try container.decodeIfPresent(String.self, forKey: .summarizerModel),
+            allowsModelArchiving: try container.decodeIfPresent(Bool.self, forKey: .allowsModelArchiving) ?? false
         )
     }
 }
@@ -223,9 +228,21 @@ public struct ArchiveCompactor: AgentContextCompactor, Codable, Sendable, Equata
         var size = 0
         var rounds: [Int] = []
         var lastNote: Int?
+        var results: [String: Int] = [:]
         for index in messages.indices {
             let message = messages[index]
             size += Self.bytes(in: message)
+            // Apply successful selections at the point they were made. Applying them at the start
+            // could undo an earlier automatic batch and invalidate a cached prefix.
+            if config.allowsModelArchiving, message.role == "tool" {
+                for id in ContextArchiveTool.selections(in: message) {
+                    guard let target = results[id], !archived.contains(target),
+                          let saving = ContextArchiveTool.saving(for: messages[target]) else { continue }
+                    archived.insert(target)
+                    size -= saving
+                }
+                if let id = message.tool_call_id { results[id] = index }
+            }
             if message.role == "assistant" {
                 if message.tool_calls?.isEmpty == false {
                     rounds.append(index)
@@ -262,7 +279,7 @@ public struct ArchiveCompactor: AgentContextCompactor, Codable, Sendable, Equata
 
     /// Bytes a pointer saves over `message`, or nil when it isn't a tool result worth archiving. Results with images
     /// or files stay, since the history tools read back text only.
-    private static func saving(archiving message: ChatMessage) -> Int? {
+    static func saving(archiving message: ChatMessage) -> Int? {
         guard message.role == "tool", message.attachments.isEmpty, let text = message.content else { return nil }
         let saving = text.utf8.count - (pointer(to: message).content?.utf8.count ?? 0)
         return saving > 0 ? saving : nil

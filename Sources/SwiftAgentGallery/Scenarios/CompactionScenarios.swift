@@ -66,6 +66,34 @@ extension MockScenario {
         )
     }()
 
+    static let selfManaged: MockScenario = {
+        let agent = GalleryFixtures.researchAgent(compaction: .selfManaged())
+        return MockScenario(
+            id: "compaction.self-managed",
+            title: "Self-managed context",
+            summary: """
+                The agent archives a source file after reading it. Inspect the next request to see the pointer \
+                and usage meter. A follow-up question brings the original file back through read_context_history.
+                """,
+            category: .compaction,
+            systemImage: "archivebox",
+            steps: [
+                .turn(agent, "How does the tokenizer handle quoted strings?", replies: [
+                    .calls(MockToolCall("files__read", #"{"path":"Sources/Parser/Tokenizer.swift"}"#)),
+                    .tools(
+                        [MockToolCall("archive_context", #"{"ids":["call_1"]}"#)],
+                        text: "Quotes toggle a flag that suppresses splitting."
+                    ),
+                    .text("It keeps whitespace and punctuation inside quotes in the same token.")
+                ]),
+                .turn(agent, "What is the exact condition for splitting?", replies: [
+                    .calls(MockToolCall("read_context_history", #"{"id":"call_1"}"#)),
+                    .text("The check is `!isQuoted && (character.isWhitespace || character.isPunctuation)`.")
+                ])
+            ]
+        )
+    }()
+
     static let searchableHistory: MockScenario = {
         let agent = GalleryFixtures.researchAgent(
             identity: AgentIdentity(id: "searching", name: "Searching agent"),

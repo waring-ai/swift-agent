@@ -20,6 +20,8 @@ extension AgentCompactionStrategy {
             return "Summary after \(config.accumulateTurns), keep \(config.tailTurns)"
         case .hybrid(let config):
             return "Hybrid, window \(config.masking.window)"
+        case .archive(let config) where config.allowsModelArchiving:
+            return "Self-managed, automatic archive at \(ContextMeasure.compact(config.tokenThreshold)) tokens"
         case .archive(let config):
             return "Archive at \(ContextMeasure.compact(config.tokenThreshold)) tokens, keep \(config.tailTurns)"
         }

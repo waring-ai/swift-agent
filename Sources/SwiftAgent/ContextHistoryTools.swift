@@ -2,7 +2,7 @@ import Foundation
 
 /// A read-only view captured for one round. The entries come from the conversation
 /// supplied to the loop, so neither tool accepts an agent or conversation selector.
-public struct ContextHistoryTools {
+public struct ContextHistoryTools: Sendable {
     let entries: ArraySlice<ContextEntry>
 
     /// Creates a reader over the supplied snapshot, retaining its entry numbers.

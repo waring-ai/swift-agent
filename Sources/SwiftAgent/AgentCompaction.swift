@@ -42,6 +42,8 @@ public struct AgentCompactionContext: Sendable, Equatable {
     /// as this conversation, so a client that sends the prompt by section (Agent Portal cuts it into cache blocks
     /// there) sends the summary's prompt exactly as it sent the turn's. Its rendering stands in for `systemPrompt`.
     public var prompt: AgentContext?
+    /// Feedback attached to active entries, in history order, for cache-compatible summaries.
+    var contextMeters: [String?]?
 
     public init(
         lastPromptTokens: Int? = nil,
@@ -110,6 +112,13 @@ public protocol AgentContextCompactor: Sendable {
 }
 
 public extension AgentContextCompactor {
+    internal var allowsModelArchiving: Bool {
+        if case .archive(let config) = self as? AgentCompactionStrategy {
+            return config.allowsModelArchiving
+        }
+        return (self as? ArchiveCompactor)?.config.allowsModelArchiving == true
+    }
+
     internal var usesSearchableHistory: Bool {
         if case .searchableHistory = self as? AgentCompactionStrategy { return true }
         return false
@@ -749,7 +758,10 @@ public struct LLMSummaryCompactor: AgentContextCompactor, Codable, Sendable, Equ
         if useInConversation {
             // The prefix as the turn sent it: a strategy that rewrites messages in its requests rewrites them here too,
             // as it did for the whole conversation, since projections keep one message for each.
-            let sent = projection.map { Array($0.compact(messages).prefix(sliceEndExclusive)) } ?? prefix
+            var sent = projection.map { Array($0.compact(messages).prefix(sliceEndExclusive)) } ?? prefix
+            if let meters = turnContext.contextMeters, meters.count == messages.count {
+                sent = sent.indices.map { ContextArchiveTool.annotate(sent[$0], meter: meters[$0]) }
+            }
             let history = sent + [ChatMessage(
                 role: "user",
                 content: """
@@ -1146,6 +1158,21 @@ public enum AgentCompactionStrategy: AgentContextCompactor, Codable, Sendable, E
         summarizerModel: String? = nil
     ) -> AgentCompactionStrategy {
         .archive(ArchiveConfig(tokenThreshold: tokenThreshold, tailTurns: tailTurns, summarizerModel: summarizerModel))
+    }
+
+    /// Lets the model archive selected text results early. Automatic archiving and summaries
+    /// still run at the configured threshold. The tail protects against automatic archiving only.
+    public static func selfManaged(
+        tokenThreshold: Int = ArchiveConfig.defaultTokenThreshold,
+        tailTurns: Int = ArchiveConfig.defaultTailTurns,
+        summarizerModel: String? = nil
+    ) -> AgentCompactionStrategy {
+        .archive(ArchiveConfig(
+            tokenThreshold: tokenThreshold,
+            tailTurns: tailTurns,
+            summarizerModel: summarizerModel,
+            allowsModelArchiving: true
+        ))
     }
 
     /// Convenience factory for Observation Masking with default or custom parameters.

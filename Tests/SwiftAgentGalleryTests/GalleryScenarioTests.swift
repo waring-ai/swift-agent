@@ -59,6 +59,16 @@ final class GalleryScenarioTests: XCTestCase {
         XCTAssertTrue(last.slots.contains { $0.isMasked || $0.projection != nil })
     }
 
+    func testSelfManagedScenarioRecoversTheFile() async throws {
+        let store = AgentInspectorStore(capacity: 1_000)
+        let run = await ScenarioRunner.run(.selfManaged, into: store)
+
+        let context = try XCTUnwrap(run.conversations.first?.context)
+        let read = context.entries.last { $0.message.name == "read_context_history" }
+        XCTAssertTrue(read?.message.content?.contains(GalleryFixtures.tokenizerSource) == true)
+        XCTAssertTrue(store.exchanges.contains { $0.request.messages.contains(where: ArchiveCompactor.isPointer) })
+    }
+
     func testSearchableHistoryScenarioReadsTheArchivedLog() async throws {
         let store = AgentInspectorStore(capacity: 1_000)
         let run = await ScenarioRunner.run(.searchableHistory, into: store)
