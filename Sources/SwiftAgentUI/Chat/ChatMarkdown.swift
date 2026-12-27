@@ -3,20 +3,21 @@
 //  SwiftAgentUI
 //
 //  Agents answer in Markdown. SwiftUI's Text renders inline Markdown only,
-//  so fenced code blocks are split out to show as code, and list bullets and
-//  headings are rewritten into forms inline Markdown can show.
+//  so tables and fenced code get their own views. List bullets and headings
+//  are rewritten into forms inline Markdown can show.
 //
 
 import Foundation
 
-/// Reads an agent's Markdown into prose and code blocks.
+/// Reads the blocks in an agent's Markdown reply.
 enum ChatMarkdown {
     enum Block: Equatable {
         case prose(String)
+        case table(ChatMarkdownTable)
         case code(String, language: String?)
     }
 
-    /// `text` split into prose and fenced code blocks, in order. An unclosed fence runs to the end.
+    /// An unclosed fence runs to the end, even if its contents look like a table.
     static func blocks(in text: String) -> [Block] {
         var blocks: [Block] = []
         var prose: [Substring] = []
@@ -32,7 +33,8 @@ enum ChatMarkdown {
             prose = []
         }
 
-        for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
+        var lines = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)[...]
+        while let line = lines.popFirst() {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if trimmed.hasPrefix("```") {
                 if isInCode {
@@ -47,6 +49,9 @@ enum ChatMarkdown {
                 }
             } else if isInCode {
                 code.append(line)
+            } else if let table = ChatMarkdownTable(header: line, remaining: &lines) {
+                flushProse()
+                blocks.append(.table(table))
             } else {
                 prose.append(line)
             }
@@ -61,7 +66,11 @@ enum ChatMarkdown {
     /// `prose` with its inline Markdown applied, bullets drawn as "•" and headings in bold.
     static func attributed(_ prose: String) -> AttributedString {
         let lines = prose.split(separator: "\n", omittingEmptySubsequences: false).map(rewrite)
-        let text = lines.joined(separator: "\n")
+        return inline(lines.joined(separator: "\n"))
+    }
+
+    /// Cells can start with literal markers like "#1" or "- " without becoming headings or lists.
+    static func inline(_ text: String) -> AttributedString {
         let options = AttributedString.MarkdownParsingOptions(
             interpretedSyntax: .inlineOnlyPreservingWhitespace,
             failurePolicy: .returnPartiallyParsedIfPossible

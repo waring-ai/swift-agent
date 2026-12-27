@@ -3,8 +3,7 @@
 //  SwiftAgentUI
 //
 //  A message as a chat shows it: the person's in a tinted bubble on the
-//  trailing side, the agent's on the leading side with its Markdown and code
-//  blocks rendered.
+//  trailing side, the agent's on the leading side with its Markdown rendered.
 //
 
 import SwiftAgent
@@ -72,6 +71,8 @@ public struct ChatMessageBubble: View {
                     case .prose(let prose):
                         Text(ChatMarkdown.attributed(prose))
                             .textSelection(.enabled)
+                    case .table(let table):
+                        ChatTableView(table: table)
                     case .code(let code, let language):
                         ChatCodeBlock(code: code, language: language)
                     }

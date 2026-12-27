@@ -38,7 +38,8 @@ AgentChatView(session: chat, suggestions: ["What changed this week?"])
 ```
 
 The view shows the agent's tool calls as they run, collapsed under one line between messages, and renders its
-Markdown and code blocks. It keeps the newest message in view unless the person has scrolled up to read, and then offers
+Markdown, including fenced code blocks and pipe tables. Wide tables scroll horizontally inside the message.
+The view keeps the newest message in view unless the person has scrolled up to read, and then offers
 a button back to it. While a turn runs, the send button stops it. A turn that fails or is stopped keeps
 the prompt, with **Retry** and **Edit** under it. If its tools had already run, the conversation keeps what they did and
 **Retry** carries on from there; otherwise it stays as it was. Earlier messages stay visible after
@@ -68,7 +69,7 @@ The pieces are public for hosts that build their own layout:
 | --- | --- |
 | `ChatTranscript` | A scrolling chat of `ChatTimelineItem`s that follows the newest, with a footer slot. `ChatTranscript(context:)` shows any conversation, read-only. |
 | `ChatTimelineItem` | A conversation as a person reads it: messages, tool calls with their outcomes, summaries and host notices. |
-| `ChatMessageBubble` | One message, with Markdown, code blocks and attachments. |
+| `ChatMessageBubble` | One message with Markdown, tables, code blocks and attachments. |
 | `ChatToolActivity` / `ChatToolStep` | A run of tool calls as one line that opens into each call's input and output. |
 | `ChatComposer` | A growing message field with attachments and a send or stop button. |
 | `AgentChatHeader` / `AgentAvatar` | An agent's avatar, name, status and context usage, with a slot for your own controls. |
