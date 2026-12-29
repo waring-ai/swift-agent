@@ -13,21 +13,9 @@ import SwiftUI
 struct ChatDelegationRow: View {
     let step: ChatToolStep
 
-    @Environment(\.chatToolTitle) private var customTitle
-
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 6) {
-                ChatToolStateIcon(state: step.state)
-                Text(customTitle(step) ?? step.title)
-                    .font(.callout.weight(.medium))
-                if let duration = step.duration {
-                    Text(duration)
-                        .font(.caption)
-                        .monospacedDigit()
-                        .foregroundStyle(.tertiary)
-                }
-            }
+            ChatToolStepHeader(step: step)
             ChatHelperList(helpers: step.helpers)
                 .padding(.leading, 20)
         }

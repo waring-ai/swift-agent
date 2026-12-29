@@ -17,6 +17,8 @@ public struct ChatTranscript<Footer: View>: View {
     private let showsToolActivity: Bool
     private let footer: Footer
 
+    @Environment(\.chatToolSelection) private var toolSelection
+
     /// `isWorking` shows a typing indicator after the items while no tool call is running.
     public init(
         items: [ChatTimelineItem],
@@ -40,6 +42,15 @@ public struct ChatTranscript<Footer: View>: View {
                         showsToolActivity: showsToolActivity,
                         footer: footer
                     )
+                    .frame(minHeight: toolSelection == nil ? nil : max(0, viewport.size.height - 1), alignment: .top)
+                    .background {
+                        if let toolSelection {
+                            Color.clear
+                                .contentShape(Rectangle())
+                                .onTapGesture { toolSelection.wrappedValue = nil }
+                                .accessibilityHidden(true)
+                        }
+                    }
                     .background(
                         GeometryReader { content in
                             Color.clear.preference(
@@ -68,6 +79,12 @@ public struct ChatTranscript<Footer: View>: View {
             .onAppear {
                 proxy.scrollTo(Self.bottom, anchor: .bottom)
             }
+            .onChange(of: selectedToolID) { [selectedToolID] current in
+                // A finished turn replaces live UUIDs with the call IDs stored in the conversation.
+                if current == nil, let selectedToolID, toolSelection?.wrappedValue == selectedToolID {
+                    toolSelection?.wrappedValue = nil
+                }
+            }
             .onChange(of: scrollKey) { _ in
                 // A message the person just sent comes into view wherever they had scrolled to.
                 if case .user? = items.last?.content {
@@ -82,6 +99,17 @@ public struct ChatTranscript<Footer: View>: View {
                 }
             }
         }
+    }
+
+    private var selectedToolID: ChatToolStep.ID? {
+        guard showsToolActivity, let id = toolSelection?.wrappedValue else { return nil }
+        let present = items.contains { item in
+            guard case .tools(let steps) = item.content else { return false }
+            return steps.contains { step in
+                step.id == id || step.helpers.contains { helper in helper.steps.contains { $0.id == id } }
+            }
+        }
+        return present ? id : nil
     }
 
     private func jumpButton(_ proxy: ScrollViewProxy) -> some View {

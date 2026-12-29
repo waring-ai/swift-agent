@@ -29,3 +29,31 @@ public enum LLMError: Error, Sendable, CustomStringConvertible {
 public protocol AgentLLMClient: Sendable {
     func complete(_ request: ChatCompletionRequest, connection: LLMSnapshot) async throws -> ChatCompletionResponse
 }
+
+public extension AgentLLMClient {
+    /// Repeats only this request on transient errors, preserving its connection and metadata.
+    /// After the last attempt the original client error reaches the caller.
+    func complete(
+        _ request: ChatCompletionRequest,
+        connection: LLMSnapshot,
+        retryPolicy: LLMRetryPolicy
+    ) async throws -> ChatCompletionResponse {
+        guard retryPolicy.maxRetries > 0 else {
+            return try await complete(request, connection: connection)
+        }
+        var remaining = retryPolicy.maxRetries
+        var delay = retryPolicy.initialDelay
+        while true {
+            try Task.checkCancellation()
+            do {
+                return try await complete(request, connection: connection)
+            } catch {
+                try Task.checkCancellation()
+                guard remaining > 0, retryPolicy.isTransient(error) else { throw error }
+                remaining -= 1
+                try await Task.sleep(for: delay)
+                delay = min(delay * 2, LLMRetryPolicy.maximumDelay)
+            }
+        }
+    }
+}

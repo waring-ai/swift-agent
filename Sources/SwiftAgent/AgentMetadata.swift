@@ -73,6 +73,7 @@ public struct AgentRequestMetadata: Sendable, Equatable, Codable {
 struct AttributingLLMClient: AgentLLMClient {
     let base: any AgentLLMClient
     let metadata: AgentRequestMetadata
+    var retryPolicy: LLMRetryPolicy = .none
 
     func complete(_ request: ChatCompletionRequest, connection: LLMSnapshot) async throws -> ChatCompletionResponse {
         var request = request
@@ -84,6 +85,6 @@ struct AttributingLLMClient: AgentLLMClient {
         } else {
             request.metadata = metadata
         }
-        return try await base.complete(request, connection: connection)
+        return try await base.complete(request, connection: connection, retryPolicy: retryPolicy)
     }
 }

@@ -603,13 +603,24 @@ public struct ToolCallTrace: Codable, Sendable, Equatable, Identifiable {
     public var name: String
     public var argsSummary: String
     public var resultSummary: String
+    /// The full text returned by the tool, including whitespace. Older traces may only have a summary.
+    /// Images and files stay on the tool message in the conversation.
+    public var result: String?
     public var ms: String
 
-    public init(id: UUID = UUID(), name: String, argsSummary: String, resultSummary: String, ms: String) {
+    public init(
+        id: UUID = UUID(),
+        name: String,
+        argsSummary: String,
+        resultSummary: String,
+        result: String? = nil,
+        ms: String
+    ) {
         self.id = id
         self.name = name
         self.argsSummary = argsSummary
         self.resultSummary = resultSummary
+        self.result = result
         self.ms = ms
     }
 }

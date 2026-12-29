@@ -161,6 +161,9 @@ public enum AgentLoop {
     /// Results reach the conversation in the order the model made the calls
     /// either way. At 1, the default, calls run one at a time.
     ///
+    /// `retryPolicy` applies to individual completions, including summaries and delegated turns.
+    /// A retry uses the same round and never repeats tools the turn already ran.
+    ///
     /// `maxIterations` caps the turn's rounds, throwing `budgetExceeded` when
     /// the model still wants another. Without it, the default, the turn runs
     /// until the model is done, the observer reports the budget spent or the
@@ -180,6 +183,7 @@ public enum AgentLoop {
         compaction: any AgentContextCompactor = AgentCompactionStrategy.archive(),
         connection: LLMSnapshot,
         llm: any AgentLLMClient,
+        retryPolicy: LLMRetryPolicy = .none,
         provider: any AgentToolProvider,
         delegation: AgentDelegation? = nil,
         observer: AgentLoopObserver = AgentLoopObserver(),
@@ -195,6 +199,7 @@ public enum AgentLoop {
             compaction: compaction,
             connection: connection,
             llm: llm,
+            retryPolicy: retryPolicy,
             provider: provider,
             delegation: delegation,
             observer: observer,
@@ -219,6 +224,7 @@ public enum AgentLoop {
         compaction: any AgentContextCompactor = AgentCompactionStrategy.archive(),
         connection: LLMSnapshot,
         llm: any AgentLLMClient,
+        retryPolicy: LLMRetryPolicy = .none,
         provider: any AgentToolProvider,
         delegation: AgentDelegation? = nil,
         observer: AgentLoopObserver = AgentLoopObserver(),
@@ -252,6 +258,7 @@ public enum AgentLoop {
                 compaction: compaction,
                 connection: connection,
                 llm: llm,
+                retryPolicy: retryPolicy,
                 provider: provider,
                 observer: observer,
                 agent: agent
@@ -312,9 +319,13 @@ public enum AgentLoop {
                         messages: priorHistory,
                         model: model,
                         connection: connection,
-                        llm: AttributingLLMClient(base: llm, metadata: AgentRequestMetadata(
-                            agent: agent, turnID: turnID, round: iterations, purpose: .compaction
-                        )),
+                        llm: AttributingLLMClient(
+                            base: llm,
+                            metadata: AgentRequestMetadata(
+                                agent: agent, turnID: turnID, round: iterations, purpose: .compaction
+                            ),
+                            retryPolicy: retryPolicy
+                        ),
                         turnContext: turnContext
                     )
                 } catch {
@@ -376,7 +387,7 @@ public enum AgentLoop {
                 round: iterations
             )
 
-            let response = try await llm.complete(request, connection: connection)
+            let response = try await llm.complete(request, connection: connection, retryPolicy: retryPolicy)
             if let promptTokens = response.usage?.prompt_tokens, promptTokens > 0 {
                 lastPromptTokens = promptTokens
             }
@@ -489,6 +500,7 @@ public enum AgentLoop {
         compaction: any AgentContextCompactor = AgentCompactionStrategy.archive(),
         connection: LLMSnapshot,
         llm: any AgentLLMClient,
+        retryPolicy: LLMRetryPolicy = .none,
         provider: any AgentToolProvider,
         delegation: AgentDelegation? = nil,
         observer: AgentLoopObserver = AgentLoopObserver(),
@@ -504,6 +516,7 @@ public enum AgentLoop {
             compaction: compaction,
             connection: connection,
             llm: llm,
+            retryPolicy: retryPolicy,
             provider: provider,
             delegation: delegation,
             observer: observer,
@@ -738,6 +751,7 @@ public extension AgentLoop {
         compaction: any AgentContextCompactor = AgentCompactionStrategy.archive(),
         connection: LLMSnapshot,
         llm: any AgentLLMClient,
+        retryPolicy: LLMRetryPolicy = .none,
         provider: (any AgentToolProvider)? = nil,
         delegation: AgentDelegation? = nil,
         agent: AgentIdentity? = nil
@@ -746,9 +760,11 @@ public extension AgentLoop {
             messages: history.filter { $0.role != "system" },
             model: model,
             connection: connection,
-            llm: AttributingLLMClient(base: llm, metadata: AgentRequestMetadata(
-                agent: agent, turnID: UUID().uuidString, purpose: .compaction
-            )),
+            llm: AttributingLLMClient(
+                base: llm,
+                metadata: AgentRequestMetadata(agent: agent, turnID: UUID().uuidString, purpose: .compaction),
+                retryPolicy: retryPolicy
+            ),
             turnContext: await compactionContext(
                 prompt: nil,
                 history: history,
@@ -773,6 +789,7 @@ public extension AgentLoop {
         compaction: any AgentContextCompactor = AgentCompactionStrategy.archive(),
         connection: LLMSnapshot,
         llm: any AgentLLMClient,
+        retryPolicy: LLMRetryPolicy = .none,
         provider: (any AgentToolProvider)? = nil,
         delegation: AgentDelegation? = nil,
         agent: AgentIdentity? = nil
@@ -782,9 +799,11 @@ public extension AgentLoop {
             messages: context.history,
             model: model,
             connection: connection,
-            llm: AttributingLLMClient(base: llm, metadata: AgentRequestMetadata(
-                agent: agent, turnID: turnID, purpose: .compaction
-            )),
+            llm: AttributingLLMClient(
+                base: llm,
+                metadata: AgentRequestMetadata(agent: agent, turnID: turnID, purpose: .compaction),
+                retryPolicy: retryPolicy
+            ),
             turnContext: await compactionContext(
                 prompt: context,
                 history: context.history,

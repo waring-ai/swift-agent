@@ -181,8 +181,38 @@ final class AgentLoopConcurrencyTests: XCTestCase {
         XCTAssertEqual(starts.first?.arguments["label"], .string("slow"))
         // The fast call finishes first; ids, not order or the model's repeated call id, pair each with its start.
         XCTAssertEqual(completions.map(\.resultSummary), ["fast done", "slow done"])
+        XCTAssertEqual(completions.map(\.result), ["fast done", "slow done"])
         XCTAssertEqual(completions.map(\.id), [starts[1].id, starts[0].id])
         XCTAssertEqual(result.toolCalls.map(\.id), starts.map(\.id))
+    }
+
+    func testTraceKeepsMultilineOutputAndDecodesWithoutIt() async throws {
+        let label = String(repeating: "line  one\n\n  line two  ", count: 12)
+        let log = ObserverLog()
+        let call = ToolCall(
+            id: "c1",
+            function: FunctionCall(name: "read_a", arguments: JSONValue.object(["label": .string(label)]).displayText)
+        )
+        let result = try await run(
+            [call],
+            maxConcurrent: 1,
+            provider: ProbeProvider(),
+            observer: AgentLoopObserver(onToolCallComplete: { await log.completed($0) })
+        )
+
+        let trace = try XCTUnwrap(result.toolCalls.first)
+        let completions = await log.completions
+        XCTAssertEqual(completions, [trace])
+        XCTAssertEqual(trace.result, label + " done")
+        XCTAssertEqual(trace.resultSummary, AgentLoop.summarize(label + " done", limit: 100))
+        let encoded = try JSONEncoder().encode(trace)
+        XCTAssertEqual(try JSONDecoder().decode(ToolCallTrace.self, from: encoded), trace)
+
+        var old = trace
+        old.result = nil
+        let legacy = try JSONEncoder().encode(old)
+        XCTAssertFalse(String(decoding: legacy, as: UTF8.self).contains(#""result""#))
+        XCTAssertEqual(try JSONDecoder().decode(ToolCallTrace.self, from: legacy), old)
     }
 
     func testBatchesGroupConsecutiveReadOnlyCalls() {

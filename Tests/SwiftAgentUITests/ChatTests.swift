@@ -40,6 +40,7 @@ final class ChatTimelineTests: XCTestCase {
         guard case .tools(let steps) = items.first?.content else { return XCTFail("expected tools") }
         XCTAssertEqual(steps.first?.attachments, [image])
         XCTAssertEqual(steps.first?.result, "")
+        XCTAssertEqual(steps.first?.contextSize(in: .characters), "charts__render{}".count)
         XCTAssertEqual(steps.first?.state, .succeeded)
     }
 
@@ -58,6 +59,45 @@ final class ChatTimelineTests: XCTestCase {
             return nil
         }
         XCTAssertEqual(attachments.first?.first?.name, "failure.png")
+    }
+
+    func testLiveToolSizeUsesTheFullTextAndTheSelectedMeasure() {
+        let start = ToolCallStart(callID: "a", name: "read", arguments: .object(["path": .string("å/b")]))
+        var step = ChatToolStep(start)
+        let input = #"{"path":"å/b"}"#
+        XCTAssertEqual(step.contextSize(in: .utf8Bytes), "read".utf8.count + input.utf8.count)
+
+        let text = String(repeating: "first  line\nsecond 🪴\n", count: 40)
+        step.finish(with: ToolCallTrace(
+            id: start.id,
+            name: "read",
+            argsSummary: "",
+            resultSummary: "first line…",
+            result: text,
+            ms: "0.1s"
+        ))
+
+        let message = ChatMessage(role: "assistant", tool_calls: [call("a", "read", input)])
+        let reply = ChatMessage(role: "tool", content: text, tool_call_id: "a")
+        XCTAssertEqual(step.result, text)
+        XCTAssertEqual(step.state, .succeeded)
+        for measure in [ContextMeasure.utf8Bytes, .characters, .tokens] {
+            XCTAssertEqual(step.contextSize(in: measure), measure.size(of: message) + measure.size(of: reply))
+        }
+    }
+
+    func testLiveStepFallsBackToSummaryForLegacyAndAttachmentOnlyTraces() {
+        var step = ChatToolStep(id: "a", name: "read")
+        var trace = ToolCallTrace(name: "read", argsSummary: "", resultSummary: "ERROR: Failed", ms: "0.1s")
+        step.finish(with: trace)
+        XCTAssertEqual(step.result, "ERROR: Failed")
+        XCTAssertEqual(step.state, .failed)
+
+        trace.result = ""
+        trace.resultSummary = "[image: chart.png]"
+        step.finish(with: trace)
+        XCTAssertEqual(step.result, "[image: chart.png]")
+        XCTAssertEqual(step.state, .succeeded)
     }
 
     func testStepTitleSourceAndSubject() {

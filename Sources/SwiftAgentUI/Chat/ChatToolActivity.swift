@@ -113,41 +113,11 @@ public struct ChatToolActivity: View {
 struct ChatToolStepRow: View {
     let step: ChatToolStep
 
-    @Environment(\.chatToolTitle) private var customTitle
     @State private var showsDetail = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Button {
-                showsDetail.toggle()
-            } label: {
-                HStack(spacing: 6) {
-                    ChatToolStateIcon(state: step.state)
-                    Text(customTitle(step) ?? step.title)
-                        .font(.callout.weight(.medium))
-                    if !step.attachments.isEmpty {
-                        Image(systemName: "photo")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .help(step.attachments.count == 1 ? "Returned an attachment" : "Returned attachments")
-                    }
-                    if let subject = step.subject {
-                        Text(subject)
-                            .font(.caption.monospaced())
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
-                    if let duration = step.duration {
-                        Text(duration)
-                            .font(.caption)
-                            .monospacedDigit()
-                            .foregroundStyle(.tertiary)
-                    }
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
+            ChatToolStepHeader(step: step, showsDetail: $showsDetail)
             if showsDetail {
                 detail
                     .padding(.leading, 20)
@@ -223,13 +193,31 @@ struct ChatToolStateIcon: View {
     }
 }
 
-// MARK: - Titles
+// MARK: - Tool display options
+
+private struct ChatToolSelectionKey: EnvironmentKey {
+    static let defaultValue: Binding<ChatToolStep.ID?>? = nil
+}
+
+private struct ChatToolContextSizesKey: EnvironmentKey {
+    static let defaultValue = false
+}
 
 private struct ChatToolTitleKey: EnvironmentKey {
     static let defaultValue: @Sendable (ChatToolStep) -> String? = { _ in nil }
 }
 
 extension EnvironmentValues {
+    var chatToolSelection: Binding<ChatToolStep.ID?>? {
+        get { self[ChatToolSelectionKey.self] }
+        set { self[ChatToolSelectionKey.self] = newValue }
+    }
+
+    var chatToolContextSizes: Bool {
+        get { self[ChatToolContextSizesKey.self] }
+        set { self[ChatToolContextSizesKey.self] = newValue }
+    }
+
     var chatToolTitle: @Sendable (ChatToolStep) -> String? {
         get { self[ChatToolTitleKey.self] }
         set { self[ChatToolTitleKey.self] = newValue }
@@ -237,6 +225,18 @@ extension EnvironmentValues {
 }
 
 extension View {
+    /// Selects a call by its step ID. The chevron still opens its details, and empty transcript space clears it.
+    /// Without a binding the whole row opens details.
+    public func chatToolSelection(_ selection: Binding<ChatToolStep.ID?>?) -> some View {
+        environment(\.chatToolSelection, selection)
+    }
+
+    /// Shows the size of each call's name, arguments and returned text in the current context measure.
+    /// Attachments are excluded. Sizes are hidden by default.
+    public func chatToolContextSizes(_ isEnabled: Bool = true) -> some View {
+        environment(\.chatToolContextSizes, isEnabled)
+    }
+
     /// Names tool calls in chat views with `title`, such as "Search the web" for a `web__search` call. Return nil
     /// to keep a step's default, its tool name as words (`ChatToolStep.title`).
     public func chatToolTitles(_ title: @escaping @Sendable (ChatToolStep) -> String?) -> some View {

@@ -45,6 +45,7 @@ struct DelegationRunner: Sendable {
     let compaction: any AgentContextCompactor
     let connection: LLMSnapshot
     let llm: any AgentLLMClient
+    let retryPolicy: LLMRetryPolicy
     let provider: any AgentToolProvider
     let observer: AgentLoopObserver
     let agent: AgentIdentity?
@@ -178,6 +179,7 @@ struct DelegationRunner: Sendable {
             compaction: delegation.compaction ?? compaction,
             connection: connection,
             llm: llm,
+            retryPolicy: retryPolicy,
             provider: provider,
             observer: observer,
             agent: agent

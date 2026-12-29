@@ -225,6 +225,7 @@ extension AgentLoop {
             name: shortToolName(name),
             argsSummary: summarize(arguments.displayText, limit: 80),
             resultSummary: summarize(result.summary, limit: 100),
+            result: result.text,
             ms: formatDuration(callStart.duration(to: clock.now))
         )
         await round.observer.onToolCallComplete?(trace)

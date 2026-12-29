@@ -10,6 +10,29 @@ A provider-neutral agent loop for Swift, and SwiftUI views for chatting with its
 
 `SwiftAgent` and `SwiftAgentUI` need macOS 13 or iOS 16. `SwiftAgentCodeMode` runs scripts on macOS 13.
 
+## Retrying a completion
+
+Retries are off by default. Pass `retryPolicy: .transient` after `llm:` to `AgentLoop.runConversationalTurn`,
+`AgentLoop.compact` or `AgentChatSession`. The policy covers each completion independently, including summaries
+and delegated turns. It keeps the same request, round and metadata. Previously executed tools run only once.
+
+```swift
+let response = try await client.complete(request, connection: connection, retryPolicy: .transient)
+```
+
+The transient policy retries timeouts, lost connections, temporary connectivity failures and
+`LLMError.api` statuses 408, 429, 500, 502, 503 and 504. It waits 500 ms before the first retry and 1 second
+before the second. Cancellation interrupts the wait. The last error propagates when the attempts run out.
+
+To include a provider-specific failure, pass a predicate that recognizes that error. The delay doubles after
+each retry up to 30 seconds.
+
+```swift
+let policy = LLMRetryPolicy(maxRetries: 3, initialDelay: .seconds(1)) { error in
+    (error as? MyProviderError)?.isTemporary == true
+}
+```
+
 ## SwiftAgentUI
 
 ```swift
@@ -45,6 +68,31 @@ the prompt, with **Retry** and **Edit** under it. If its tools had already run, 
 **Retry** carries on from there; otherwise it stays as it was. Earlier messages stay visible after
 compaction, with a marker where the agent sees a summary instead. `session.context` is the conversation to save or
 pass on; `reset(to:)` restores one. Pass `llm: inspector.recording(client)` to inspect the same agent live.
+
+### Inspect tool calls
+
+```swift
+@State private var selectedToolID: ChatToolStep.ID?
+
+AgentChatView(session: chat)
+    .chatToolSelection($selectedToolID)
+    .chatToolContextSizes()
+```
+
+Both options work independently on chat views and transcripts. With selection enabled, click a row to select
+its step ID and use the chevron to open its details. Click empty transcript space to clear the selection.
+Without a binding, clicking the row opens its details as usual. Live calls use the trace UUID string.
+Saved calls use the model's call ID. The transcript clears selection when the selected step disappears.
+
+Sizes include the tool name, compact JSON arguments and returned text. They exclude attachments and use
+the current `.contextMeasure`, which defaults to estimated tokens. Pass `.chatToolContextSizes(false)` to
+hide sizes again.
+
+The completion observer and the turn's `toolCalls` include the full text in `ToolCallTrace.result`.
+Use `resultSummary` for a short preview or for older traces without a result. Encoded traces now include
+the full text, so consider what your host logs or stores. Images and files stay on the tool message.
+
+### Chat context and custom turns
 
 The header shows how full the agent's context is until its next compaction (see
 [Context usage](#context-usage)). Without a header, it shows under the composer.

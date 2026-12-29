@@ -582,6 +582,8 @@ final class SwiftAgentTests: XCTestCase {
 
         let toolMessages = result.messages.filter { $0.role == "tool" }
         XCTAssertEqual(toolMessages.count, 2)
+        XCTAssertEqual(completed.map(\.result), toolMessages.map(\.content))
+        XCTAssertEqual(result.toolCalls, completed)
         XCTAssertTrue(toolMessages[0].content?.contains("ERROR: boom") == true)
         XCTAssertTrue(toolMessages[1].content?.contains("is not available in the current view") == true)
     }

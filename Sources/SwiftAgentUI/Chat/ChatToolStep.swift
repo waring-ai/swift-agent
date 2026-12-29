@@ -6,6 +6,7 @@
 //  what, and whether it worked, rather than the call's wire form.
 //
 
+import Foundation
 import SwiftAgent
 
 /// One tool call the agent made, and its outcome once it finished.
@@ -85,7 +86,12 @@ public struct ChatToolStep: Sendable, Equatable, Identifiable {
     /// Records the call's outcome.
     mutating func finish(with trace: ToolCallTrace) {
         state = Self.state(of: trace.resultSummary)
-        result = trace.resultSummary
+        // For attachment-only calls the summary supplies a file label until the message arrives.
+        if let text = trace.result, !text.isEmpty {
+            result = text
+        } else {
+            result = trace.resultSummary
+        }
         duration = trace.ms
     }
 
@@ -137,6 +143,15 @@ public struct ChatToolStep: Sendable, Equatable, Identifiable {
         }
         let strings = fields.values.compactMap(\.stringValue).filter { !$0.isEmpty }
         return strings.count == 1 ? strings[0] : nil
+    }
+
+    /// Use compact JSON so indentation added by the detail view doesn't inflate the call's size.
+    func contextSize(in measure: ContextMeasure) -> Int {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .withoutEscapingSlashes
+        let input = (try? encoder.encode(arguments)).map { String(decoding: $0, as: UTF8.self) }
+        return measure.size(of: name) + measure.size(of: input ?? arguments.displayText)
+            + measure.size(of: result ?? "")
     }
 
     // MARK: - Helpers

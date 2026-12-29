@@ -98,6 +98,7 @@ final class DelegationTests: XCTestCase {
 
     private func run(
         _ client: AgentScriptClient,
+        retryPolicy: LLMRetryPolicy = .none,
         delegation: AgentDelegation? = AgentDelegation(),
         observer: AgentLoopObserver = AgentLoopObserver()
     ) async throws -> AgentTurnResult {
@@ -107,6 +108,7 @@ final class DelegationTests: XCTestCase {
             model: "test-model",
             connection: LLMSnapshot(baseURL: "https://example.com", apiKey: "test"),
             llm: client,
+            retryPolicy: retryPolicy,
             provider: ReadWriteProvider(),
             delegation: delegation,
             observer: observer,
@@ -224,6 +226,22 @@ final class DelegationTests: XCTestCase {
         XCTAssertEqual(entry?.delegation?.first?.report, "Half of it.")
         let last = await client.requests(from: "lead.helper-1").last
         XCTAssertTrue(last?.messages.last?.content?.contains("no rounds left") == true, "the late call wasn't run")
+    }
+
+    func testHelperRetriesOnlyItsFailedCompletion() async throws {
+        let client = AgentScriptClient([
+            "lead": [.call("delegate", Self.twoTasks), .text("Done.")],
+            "lead.helper-1": [.fail, .text("Looked.")],
+            "lead.helper-2": [.text("Changed.")]
+        ])
+
+        let result = try await run(client, retryPolicy: LLMRetryPolicy(maxRetries: 1, initialDelay: .zero))
+
+        let entry = result.context.entries.first { $0.kind == .toolResult }
+        XCTAssertEqual(entry?.delegation?.map(\.outcome), [.finished, .finished])
+        let requests = await client.requests(from: "lead.helper-1")
+        XCTAssertEqual(requests.map { $0.metadata?.round }, [1, 1])
+        XCTAssertEqual(result.spend.calls, 4)
     }
 
     func testAFailedHelperDoesNotStopTheOthers() async throws {
