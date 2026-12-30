@@ -285,15 +285,12 @@ public enum AgentLoop {
                 withdrawn: withdrawn
             )
             // As the last request went, so an in-conversation summary repeats its prompt and tools.
-            if !round.offersArchive,
-               compaction.offersArchive(projection: compaction.compact(priorHistory), canonical: priorHistory) {
-                round.addArchive()
-            }
+            round.addArchiveGuidanceIfNeeded(for: compaction, canonical: priorHistory)
             conversation.sections = round.sections
             conversation.separator = round.separator
             let skills = round.skills
             let skillTool = round.skillTool
-            var toolDefs = round.tools
+            let toolDefs = round.tools
 
             let renderedSystem = conversation.render()
             var turnContext = AgentCompactionContext(
@@ -338,16 +335,14 @@ public enum AgentLoop {
             }
             if compactionResult.canonicalMessages != priorHistory {
                 lastPromptTokens = nil
+                round.addArchiveGuidanceIfNeeded(
+                    for: compaction,
+                    canonical: compactionResult.canonicalMessages,
+                    projection: compactionResult.requestMessages
+                )
+                conversation.sections = round.sections
             }
             conversation.applyCompaction(compactionResult.canonicalMessages, turnID: turnID, round: iterations)
-            if !round.offersArchive, compaction.offersArchive(
-                projection: compactionResult.requestMessages,
-                canonical: compactionResult.canonicalMessages
-            ) {
-                round.addArchive()
-                conversation.sections = round.sections
-                toolDefs = round.tools
-            }
             if !compactionResult.spend.isEmpty {
                 spend += compactionResult.spend
                 if let reason = await observer.onSpend?(compactionResult.spend) {
@@ -418,7 +413,7 @@ public enum AgentLoop {
                             tools: toolDefs,
                             skills: skills,
                             skillTool: skillTool,
-                            history: compaction.usesSearchableHistory || round.offersArchive
+                            history: compaction.usesHistoryTools
                                 ? ContextHistoryTools(entries: conversation.entries.dropLast()) : nil,
                             archiveCandidates: compaction.allowsModelArchiving ? compactionResult.requestMessages : nil,
                             loadedSkillIDs: AgentSkillTool.loadedSkillIDs(in: compactionResult.requestMessages),
@@ -544,10 +539,9 @@ public enum AgentLoop {
         var conversation = context
         conversation.beginTurn(with: userContent, turnID: turnID)
         var round = await composeRound(provider: provider, compaction: compaction, delegation: delegation)
-        let projection = compaction.compact(conversation.history)
-        if !round.offersArchive, compaction.offersArchive(projection: projection, canonical: conversation.history) {
-            round.addArchive()
-        }
+        let history = conversation.history
+        let projection = compaction.compact(history)
+        round.addArchiveGuidanceIfNeeded(for: compaction, canonical: history, projection: projection)
         conversation.sections = round.sections
         conversation.separator = round.separator
         return makeRequest(
@@ -581,23 +575,26 @@ public enum AgentLoop {
     struct Round {
         var sections: [ContextSection]
         var separator: String
-        var tools: [AgentToolDefinition]
+        let tools: [AgentToolDefinition]
         var skills: [AgentSkill]
         var skillTool: AgentSkillTool
 
-        /// Whether the round offers the archive's history tools and guidance.
-        var offersArchive: Bool {
-            sections.contains {
+        /// Only the guidance depends on whether the model sees pointers or a summary.
+        mutating func addArchiveGuidanceIfNeeded(
+            for compaction: any AgentContextCompactor,
+            canonical: [ChatMessage],
+            projection: [ChatMessage]? = nil
+        ) {
+            guard compaction.archiveConfig != nil else { return }
+            guard !sections.contains(where: {
                 $0.id == ArchiveCompactor.guidanceSection.id || $0.id == ContextArchiveTool.guidance.id
-            }
-        }
+            }) else { return }
 
-        /// Adds the history tools and the guidance for reading archived results back.
-        mutating func addArchive() {
-            guard !offersArchive else { return }
-            sections.append(ArchiveCompactor.guidanceSection)
-            tools.removeAll { ContextHistoryTools.names.contains($0.name) }
-            tools.append(contentsOf: ContextHistoryTools.definitions)
+            let projected = projection ?? compaction.compact(canonical)
+            if projected.contains(where: ArchiveCompactor.isPointer)
+                || canonical.contains(where: LLMSummaryCompactor.isCheckpoint) {
+                sections.append(ArchiveCompactor.guidanceSection)
+            }
         }
     }
 
@@ -625,7 +622,7 @@ public enum AgentLoop {
             tools.removeAll { $0.name == ContextArchiveTool.name }
             tools.append(ContextArchiveTool.definition)
         }
-        if compaction.usesSearchableHistory || compaction.allowsModelArchiving {
+        if compaction.usesHistoryTools {
             tools.removeAll { ContextHistoryTools.names.contains($0.name) }
             tools.append(contentsOf: ContextHistoryTools.definitions)
         }
@@ -836,15 +833,8 @@ public extension AgentLoop {
         delegation: AgentDelegation?
     ) async -> AgentCompactionContext {
         guard let provider else { return AgentCompactionContext() }
-        var round = await composeRound(
-            provider: provider,
-            compaction: compaction.allowsModelArchiving ? compaction : AgentCompactionStrategy.none,
-            delegation: delegation
-        )
-        if !round.offersArchive,
-           compaction.offersArchive(projection: compaction.compact(history), canonical: history) {
-            round.addArchive()
-        }
+        var round = await composeRound(provider: provider, compaction: compaction, delegation: delegation)
+        round.addArchiveGuidanceIfNeeded(for: compaction, canonical: history)
         let sent = prompt.flatMap { $0.isEmpty ? nil : $0 }
         let sections = AgentContext(
             id: prompt?.id,

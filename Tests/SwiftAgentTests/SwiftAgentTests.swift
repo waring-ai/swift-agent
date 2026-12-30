@@ -606,6 +606,7 @@ final class SwiftAgentTests: XCTestCase {
             history: [],
             userPrompt: "Use the tool",
             model: "test-model",
+            compaction: AgentCompactionStrategy.none,
             connection: LLMSnapshot(baseURL: "https://example.com", apiKey: "test"),
             llm: llm,
             provider: provider
@@ -2053,10 +2054,15 @@ final class SwiftAgentTests: XCTestCase {
         let llm = PurposeLLMClient()
         let connection = LLMSnapshot(baseURL: "https://example.com", apiKey: "test")
         let agent = AgentIdentity(id: "planner", name: "Planner")
+        let compaction = LLMSummaryCompactor(
+            customPrompt: "Summarise for the planner.",
+            inConversationSummary: true
+        )
         let turn = try await AgentLoop.runConversationalTurn(
             context: AgentContext(id: "conv", history: []),
             userPrompt: "Plan it",
             model: "agent-model",
+            compaction: compaction,
             connection: connection,
             llm: llm,
             provider: provider,
@@ -2066,12 +2072,7 @@ final class SwiftAgentTests: XCTestCase {
         let result = try await AgentLoop.compact(
             context: turn.context,
             model: "agent-model",
-            compaction: LLMSummaryCompactor(
-                accumulateTurns: 1,
-                tailTurns: 0,
-                customPrompt: "Summarise for the planner.",
-                inConversationSummary: true
-            ),
+            compaction: compaction,
             connection: connection,
             llm: llm,
             provider: provider,

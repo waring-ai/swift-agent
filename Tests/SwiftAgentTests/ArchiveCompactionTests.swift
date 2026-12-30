@@ -11,7 +11,6 @@ final class ArchiveCompactionTests: XCTestCase {
         let strategy = AgentCompactionStrategy.archive()
 
         XCTAssertEqual(strategy.compact(messages), messages)
-        XCTAssertFalse(strategy.offersArchive(projection: strategy.compact(messages), canonical: messages))
     }
 
     func testArchivesOlderNotedResultsInOneBatchAndKeepsTheTail() {
@@ -111,7 +110,7 @@ final class ArchiveCompactionTests: XCTestCase {
 
     // MARK: - Agent loop
 
-    func testDefaultStrategyLeavesSmallConversationsUnchanged() async {
+    func testDefaultStrategyOffersHistoryToolsWithoutArchiveGuidanceBeforeCompaction() async {
         let request = await AgentLoop.prepareRequest(
             context: AgentContext(history: Self.session(rounds: 3, resultLength: 500)),
             userContent: [.text("Next")],
@@ -120,26 +119,54 @@ final class ArchiveCompactionTests: XCTestCase {
             provider: StaticAgentToolProvider(systemPrompt: "System.", tools: [])
         )
 
-        XCTAssertNil(request.tools)
+        XCTAssertEqual(request.tools, ContextHistoryTools.definitions.map(\.chatTool))
         XCTAssertFalse(request.messages.first?.content?.contains(ArchiveCompactor.guidance) == true)
         XCTAssertFalse(request.messages.contains(where: ArchiveCompactor.isPointer))
     }
 
-    func testSummarizedConversationsOfferTheHistoryTools() async {
-        let checkpoint = ChatMessage(role: "user", content: "\(LLMSummaryCompactor.checkpointHeader)\nEarlier work.")
-        let request = await AgentLoop.prepareRequest(
-            context: AgentContext(history: [ChatMessage(role: "user", content: "Start"), checkpoint]),
+    func testHistoryToolsStayInOrderAcrossTheFirstSummary() async throws {
+        let llm = ArchiveReplyClient()
+        let provider = StaticAgentToolProvider(systemPrompt: "System.", tools: [])
+        let delegation = AgentDelegation()
+        let turn = try await AgentLoop.runConversationalTurn(
+            context: AgentContext(),
+            userPrompt: "Start",
+            model: "test",
+            connection: connection,
+            llm: llm,
+            provider: provider,
+            delegation: delegation
+        )
+        let compacted = try await AgentLoop.compact(
+            context: turn.context,
+            model: "test",
+            connection: connection,
+            llm: llm,
+            provider: provider,
+            delegation: delegation
+        )
+        let next = await AgentLoop.prepareRequest(
+            context: compacted.context,
             userContent: [.text("Next")],
             model: "test",
             connection: connection,
-            provider: StaticAgentToolProvider(systemPrompt: "System.", tools: [])
+            provider: provider,
+            delegation: delegation
         )
 
-        XCTAssertEqual(Set(request.tools?.map(\.function.name) ?? []), ContextHistoryTools.names)
-        XCTAssertTrue(request.messages.first?.content?.hasSuffix(ArchiveCompactor.guidance) == true)
+        let requests = await llm.requests
+        let first = try XCTUnwrap(requests.first)
+        let summary = try XCTUnwrap(requests.first { $0.metadata?.purpose == .compaction })
+        XCTAssertEqual(
+            first.tools?.map(\.function.name),
+            ["search_context_history", "read_context_history", "delegate"]
+        )
+        XCTAssertEqual(summary.tools, first.tools)
+        XCTAssertEqual(next.tools, first.tools)
+        XCTAssertTrue(next.messages.first?.content?.hasSuffix(ArchiveCompactor.guidance) == true)
     }
 
-    func testTurnOffersHistoryToolsAndGuidanceOnceSomethingIsArchived() async throws {
+    func testTurnKeepsHistoryToolsAndAddsGuidanceWhenResultsAreArchived() async throws {
         let llm = ArchiveReplyClient()
         let compactor = ArchiveCompactor(config: ArchiveConfig(tokenThreshold: 2_000, tailTurns: 2))
         let result = try await AgentLoop.runConversationalTurn(
@@ -155,7 +182,7 @@ final class ArchiveCompactionTests: XCTestCase {
         let requests = await llm.requests
         let turn = try XCTUnwrap(requests.first { $0.metadata?.purpose == .turn })
         XCTAssertTrue(turn.messages.contains(where: ArchiveCompactor.isPointer))
-        XCTAssertEqual(Set(turn.tools?.map(\.function.name) ?? []), ContextHistoryTools.names)
+        XCTAssertEqual(turn.tools, ContextHistoryTools.definitions.map(\.chatTool))
         XCTAssertTrue(turn.messages.first?.content?.contains(ArchiveCompactor.guidance) == true)
         let metadata = try XCTUnwrap(turn.metadata)
         let window = try XCTUnwrap(metadata.window)
@@ -188,7 +215,6 @@ final class ArchiveCompactionTests: XCTestCase {
         XCTAssertEqual(summary.messages.first?.content, "System.")
         XCTAssertTrue(summary.messages.contains(where: ArchiveCompactor.isPointer))
         XCTAssertTrue(summary.messages.last?.content?.contains("keep the call ID") == true)
-        XCTAssertTrue(compactor.offersArchive(projection: result.requestMessages, canonical: result.canonicalMessages))
     }
 
     func testASummaryPartwayThroughATurnKeepsItsQuestion() async throws {

@@ -112,11 +112,15 @@ public protocol AgentContextCompactor: Sendable {
 }
 
 public extension AgentContextCompactor {
-    internal var allowsModelArchiving: Bool {
+    internal var archiveConfig: ArchiveConfig? {
         if case .archive(let config) = self as? AgentCompactionStrategy {
-            return config.allowsModelArchiving
+            return config
         }
-        return (self as? ArchiveCompactor)?.config.allowsModelArchiving == true
+        return (self as? ArchiveCompactor)?.config
+    }
+
+    internal var allowsModelArchiving: Bool {
+        archiveConfig?.allowsModelArchiving == true
     }
 
     internal var usesSearchableHistory: Bool {
@@ -124,19 +128,9 @@ public extension AgentContextCompactor {
         return false
     }
 
-    /// Whether a request that sends `projection`, with `canonical` behind it, offers the history tools along with
-    /// the archive guidance: once the archive strategy has archived or summarized anything, so a conversation that
-    /// never grows that large is sent exactly as without it.
-    internal func offersArchive(projection: [ChatMessage], canonical: [ChatMessage]) -> Bool {
-        let isArchive: Bool
-        if case .archive = self as? AgentCompactionStrategy {
-            isArchive = true
-        } else {
-            isArchive = self is ArchiveCompactor
-        }
-        guard isArchive else { return false }
-        return projection.contains(where: ArchiveCompactor.isPointer)
-            || canonical.contains(where: LLMSummaryCompactor.isCheckpoint)
+    /// Keep the tool list stable across compaction and allow reads of history supplied by the host.
+    internal var usesHistoryTools: Bool {
+        usesSearchableHistory || archiveConfig != nil
     }
 
     func prepareTurn(

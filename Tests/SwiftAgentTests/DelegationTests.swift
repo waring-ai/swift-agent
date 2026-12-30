@@ -151,12 +151,12 @@ final class DelegationTests: XCTestCase {
         let lead = await client.requests(from: "lead").first
         let reader = await client.requests(from: "lead.helper-1").first
         let editor = await client.requests(from: "lead.helper-2").first
-        XCTAssertEqual(toolNames(lead), ["read", "write", "delegate"])
+        XCTAssertEqual(toolNames(lead), ContextHistoryTools.names.union(["read", "write", "delegate"]))
         let offered = lead?.tools?.filter { $0.function.name == "delegate" } ?? []
         XCTAssertEqual(offered.count, 1)
         XCTAssertNotEqual(offered.first?.function.description, "the provider's own")
-        XCTAssertEqual(toolNames(reader), ["read"])
-        XCTAssertEqual(toolNames(editor), ["read", "write"])
+        XCTAssertEqual(toolNames(reader), ContextHistoryTools.names.union(["read"]))
+        XCTAssertEqual(toolNames(editor), ContextHistoryTools.names.union(["read", "write"]))
         XCTAssertEqual(reader?.messages.map(\.role), ["system", "user"])
         XCTAssertEqual(reader?.messages.last?.content, "Read it.")
         XCTAssertTrue(reader?.messages.first?.content?.hasPrefix("You edit files.") == true)

@@ -315,10 +315,11 @@ When pointers alone no longer keep the conversation under the threshold, the tur
 last three rounds within the conversation, so the provider serves the history from its prompt cache. The summary keeps
 the call IDs of archived results that still matter.
 
-Once anything is archived or summarized, requests add `search_context_history` (one `query` or several `terms`) and
-`read_context_history` (by entry number, or by an archived result's call `id`), and a system prompt section telling
-the agent to read details back rather than trust its notes. A conversation that never grows that large is sent exactly
-as with `.none`. Nothing is deleted: the originals stay in the context's entries, and the history tools read them.
+Archive offers `search_context_history` (one `query` or several `terms`) and `read_context_history` (by entry number or
+tool call `id`) from the first request. Both tools read the full `AgentContext.entries`, including history the host
+preloaded outside the active conversation. Compaction keeps the tool definitions and their order stable for prompt
+caching. Once results are archived or history is summarized, the system prompt reminds the agent to check the
+originals, which remain in the context.
 
 ```swift
 compaction: AgentCompactionStrategy.archive(tokenThreshold: 120_000, tailTurns: 5)

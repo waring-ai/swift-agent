@@ -2,6 +2,29 @@ import XCTest
 @testable import SwiftAgent
 
 final class SearchableHistoryTests: XCTestCase {
+    func testArchiveSearchesAndReadsPreloadedEntriesBeforeCompaction() async throws {
+        let client = HistoryClient()
+        let entry = ContextEntry(
+            message: ChatMessage(role: "tool", content: "Dock seven", tool_call_id: "lookup", name: "lookup_delivery"),
+            state: .summarized(by: nil)
+        )
+        let result = try await AgentLoop.runConversationalTurn(
+            context: AgentContext(id: "seeded", entries: [entry]),
+            userPrompt: "Which dock?",
+            model: "test",
+            compaction: ArchiveCompactor(),
+            connection: LLMSnapshot(baseURL: "https://example.com", apiKey: "test"),
+            llm: client,
+            provider: StaticAgentToolProvider(systemPrompt: "", tools: [])
+        )
+
+        let requests = await client.requests
+        XCTAssertEqual(requests.first?.messages.map(\.content), ["Which dock?"])
+        XCTAssertEqual(requests.first?.tools, ContextHistoryTools.definitions.map(\.chatTool))
+        XCTAssertTrue(result.toolCalls.first?.resultSummary.contains("[0] tool") == true)
+        XCTAssertTrue(result.toolCalls.last?.resultSummary.contains("Dock seven") == true)
+    }
+
     func testReadsArchivedResultAfterContextRestoration() async throws {
         let client = HistoryClient()
         let strategy = AgentCompactionStrategy.searchableHistory(tailTurns: 1)
